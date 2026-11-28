@@ -21,14 +21,11 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Launch
 import androidx.compose.material.icons.filled.AccountCircle
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Key
@@ -36,9 +33,6 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -49,13 +43,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,8 +66,12 @@ import androidx.compose.ui.unit.sp
 import dev.agentic.core.data.KeystoreSecretStorage
 import dev.agentic.core.network.hub.BackendMode
 import dev.agentic.core.network.hub.DesktopHubConfig
+import dev.agentic.core.network.hub.DesktopHubDiscovery
 import dev.agentic.core.network.hub.HubConnectionState
 import dev.agentic.core.network.hub.LocalBackendLifecycleManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 private val AgBackground = Color(0xFF101010)
@@ -117,6 +114,26 @@ fun SettingsScreen(
     onClearBundleClick: (() -> Unit)? = null,
     onConnectRemoteHost: ((String) -> Unit)? = null,
     onDisableRemoteHost: (() -> Unit)? = null,
+    codeSyntaxTheme: String = "Default",
+    onCodeSyntaxThemeChange: ((String) -> Unit)? = null,
+    biometricLockEnabled: Boolean = false,
+    onBiometricLockChange: ((Boolean) -> Unit)? = null,
+    layoutEmulation: String = "Auto",
+    onLayoutEmulationChange: ((String) -> Unit)? = null,
+    onTestNotification: (() -> Unit)? = null,
+    onTestShareSheet: (() -> Unit)? = null,
+    onToggleKeepAliveService: (() -> Unit)? = null,
+    installedBackendVersion: String? = null,
+    targetUpstreamVersion: String = "2.36.0",
+    isUpdateRequired: Boolean = false,
+    isUpdatingBackend: Boolean = false,
+    updateProgressPercent: Int = 0,
+    updateProgressMessage: String = "",
+    updateErrorMessage: String? = null,
+    onUpdateBackendClick: (() -> Unit)? = null,
+    emulateLegacyVersion: Boolean = false,
+    onEmulateLegacyVersionChange: ((Boolean) -> Unit)? = null,
+    onDowngradeToLegacyClick: (() -> Unit)? = null,
     onClose: (() -> Unit)? = null
 ) {
     val scrollState = rememberScrollState()
@@ -130,17 +147,8 @@ fun SettingsScreen(
         if (tf != null) FontFamily(tf) else FontFamily.SansSerif
     }
 
-    var apiKeyInput by remember {
-        mutableStateOf(secretStorage?.getApiKey("gemini") ?: "")
-    }
-    var keySavedMessage by remember { mutableStateOf<String?>(null) }
-    var showApiKey by remember { mutableStateOf(false) }
-
-    var hubHost by remember { mutableStateOf("10.0.2.2") }
-    var hubPort by remember { mutableStateOf("57734") }
-    var hubCsrfToken by remember { mutableStateOf("") }
-    var hubUseTls by remember { mutableStateOf(false) }
-    var showHubCsrf by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
 
     val textFieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = AgAccentBlue,
@@ -371,18 +379,6 @@ fun SettingsScreen(
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text("Restart", fontFamily = googleSans)
                                     }
-
-                                    OutlinedButton(
-                                        onClick = { onStopLocalBackend?.invoke() },
-                                        border = BorderStroke(1.dp, AgCardBorder),
-                                        shape = RoundedCornerShape(10.dp),
-                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AgError),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Stop", fontFamily = googleSans)
-                                    }
                                 }
                             }
 
@@ -450,6 +446,70 @@ fun SettingsScreen(
                             }
                         }
 
+                        if (onUpdateBackendClick != null) {
+                            HorizontalDivider(color = AgCardBorder, thickness = 1.dp)
+                            val versionSummary = if (!installedBackendVersion.isNullOrBlank()) {
+                                "Installed v$installedBackendVersion • Latest v$targetUpstreamVersion"
+                            } else {
+                                "Latest supported version: v$targetUpstreamVersion"
+                            }
+                            Text(
+                                text = versionSummary,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                color = if (isUpdateRequired) Color(0xFFFFB74D) else AgMutedText
+                            )
+                            if (isUpdateRequired && !isUpdatingBackend) {
+                                Text(
+                                    text = "You are not on Antigravity v$targetUpstreamVersion. Please update to get the latest features and mobile compatibility fixes.",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans),
+                                    color = Color(0xFFFFCC80)
+                                )
+                            }
+                            if (isUpdatingBackend) {
+                                Text(
+                                    text = updateProgressMessage.ifBlank { "Updating to v$targetUpstreamVersion..." },
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans),
+                                    color = AgAccentBlue
+                                )
+                                LinearProgressIndicator(
+                                    progress = { (updateProgressPercent / 100f).coerceIn(0f, 1f) },
+                                    color = AgAccentBlue,
+                                    trackColor = AgSecondary,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else if (isUpdateRequired) {
+                                Button(
+                                    onClick = { onUpdateBackendClick.invoke() },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AgAccentBlue, contentColor = Color.White),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Update to v$targetUpstreamVersion", fontFamily = googleSans)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onUpdateBackendClick.invoke() },
+                                    border = BorderStroke(1.dp, AgCardBorder),
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AgForeground),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Reinstall / Refresh v$targetUpstreamVersion Runtime", fontFamily = googleSans)
+                                }
+                            }
+                            if (!updateErrorMessage.isNullOrBlank()) {
+                                Text(
+                                    text = updateErrorMessage,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans),
+                                    color = AgError
+                                )
+                            }
+                        }
+
                         if (!latestAuthUrl.isNullOrBlank()) {
                             Button(
                                 onClick = { onOpenAuthUrl?.invoke(latestAuthUrl) },
@@ -497,217 +557,97 @@ fun SettingsScreen(
                                 )
                             }
                         }
-                    }
-                }
 
-                // Card 2: Execution Mode
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = AgCard,
-                    border = BorderStroke(1.dp, AgCardBorder)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Computer,
-                                contentDescription = null,
-                                tint = AgAccentBlue,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Backend Mode",
-                                style = MaterialTheme.typography.titleSmall.copy(
-                                    fontFamily = googleSans,
-                                    fontWeight = FontWeight.SemiBold
-                                ),
-                                color = Color.White
-                            )
-                        }
-
-                        val modes = listOf(
-                            Triple(BackendMode.STANDALONE_IN_APP_BACKEND, "On-Device Standalone", "Runs directly on Android"),
-                            Triple(BackendMode.ORIGINAL_DESKTOP_HUB, "Desktop Hub", "Relay to desktop over Wi-Fi/LAN"),
-                            Triple(BackendMode.LOCAL_GEMINI_FALLBACK, "Gemini API (BYOK)", "Direct Gemini API key fallback")
-                        )
-
-                        modes.forEach { (mode, title, subtitle) ->
-                            val selected = backendMode == mode
+                        if (onBiometricLockChange != null) {
+                            HorizontalDivider(color = AgCardBorder, thickness = 1.dp)
                             Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onBackendModeChange?.invoke(mode) }
-                                    .padding(vertical = 4.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                RadioButton(
-                                    selected = selected,
-                                    onClick = { onBackendModeChange?.invoke(mode) },
-                                    colors = RadioButtonDefaults.colors(
-                                        selectedColor = AgAccentBlue,
-                                        unselectedColor = AgMutedText
-                                    )
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Column {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                                     Text(
-                                        text = title,
+                                        text = "Biometric App Lock",
                                         style = MaterialTheme.typography.bodyMedium.copy(
                                             fontFamily = googleSans,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                            fontWeight = FontWeight.Medium
                                         ),
-                                        color = if (selected) Color.White else AgForeground
+                                        color = Color.White
                                     )
                                     Text(
-                                        text = subtitle,
+                                        text = "Require fingerprint, face, or device PIN on launch.",
                                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans),
                                         color = AgMutedText
                                     )
                                 }
-                            }
-                        }
-
-                        if (backendMode == BackendMode.ORIGINAL_DESKTOP_HUB) {
-                            HorizontalDivider(color = AgCardBorder, thickness = 1.dp)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedTextField(
-                                    value = hubHost,
-                                    onValueChange = { hubHost = it },
-                                    label = { Text("Host / IP") },
-                                    colors = textFieldColors,
-                                    modifier = Modifier.weight(2f),
-                                    singleLine = true
-                                )
-                                OutlinedTextField(
-                                    value = hubPort,
-                                    onValueChange = { hubPort = it },
-                                    label = { Text("Port") },
-                                    colors = textFieldColors,
-                                    modifier = Modifier.weight(1f),
-                                    singleLine = true
+                                Switch(
+                                    checked = biometricLockEnabled,
+                                    onCheckedChange = { onBiometricLockChange.invoke(it) },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = AgAccentBlue,
+                                        uncheckedThumbColor = AgMutedText,
+                                        uncheckedTrackColor = AgSecondary
+                                    )
                                 )
                             }
-                            OutlinedTextField(
-                                value = hubCsrfToken,
-                                onValueChange = { hubCsrfToken = it },
-                                label = { Text("CSRF Token") },
-                                colors = textFieldColors,
-                                visualTransformation = if (showHubCsrf) VisualTransformation.None else PasswordVisualTransformation(),
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                                trailingIcon = {
-                                    IconButton(onClick = { showHubCsrf = !showHubCsrf }) {
-                                        Icon(
-                                            imageVector = if (showHubCsrf) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                            contentDescription = "Toggle token visibility",
-                                            tint = AgMutedText
-                                        )
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                singleLine = true
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Button(
-                                    onClick = {
-                                        val portInt = hubPort.trim().toIntOrNull() ?: if (hubUseTls) 57733 else 57734
-                                        onConnectDesktopHub?.invoke(
-                                            DesktopHubConfig(
-                                                host = hubHost.trim(),
-                                                port = portInt,
-                                                csrfToken = hubCsrfToken.trim(),
-                                                useTls = hubUseTls
-                                            )
-                                        )
-                                    },
-                                    enabled = hubCsrfToken.isNotBlank() && hubConnectionState !is HubConnectionState.Connected,
-                                    colors = ButtonDefaults.buttonColors(containerColor = AgAccentBlue, contentColor = Color.White),
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Pair Hub", fontFamily = googleSans)
-                                }
-                                if (hubConnectionState is HubConnectionState.Connected) {
-                                    OutlinedButton(
-                                        onClick = { onDisconnectDesktopHub?.invoke() },
-                                        border = BorderStroke(1.dp, AgCardBorder),
-                                        shape = RoundedCornerShape(10.dp)
-                                    ) {
-                                        Text("Disconnect", fontFamily = googleSans, color = AgForeground)
-                                    }
-                                }
-                            }
                         }
+                    }
+                }
 
-                        if (backendMode == BackendMode.LOCAL_GEMINI_FALLBACK) {
-                            HorizontalDivider(color = AgCardBorder, thickness = 1.dp)
-                            OutlinedTextField(
-                                value = apiKeyInput,
-                                onValueChange = {
-                                    apiKeyInput = it
-                                    keySavedMessage = null
-                                },
-                                label = { Text("Gemini API Key") },
-                                placeholder = { Text("AIzaSy...") },
-                                colors = textFieldColors,
-                                visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                                trailingIcon = {
-                                    IconButton(onClick = { showApiKey = !showApiKey }) {
-                                        Icon(
-                                            imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                            contentDescription = "Toggle key visibility",
-                                            tint = AgMutedText
-                                        )
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                singleLine = true
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Button(
-                                    onClick = {
-                                        secretStorage?.saveApiKey("gemini", apiKeyInput.trim())
-                                        keySavedMessage = "Key saved"
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = AgAccentBlue, contentColor = Color.White),
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Save Key", fontFamily = googleSans)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        secretStorage?.clearApiKey("gemini")
-                                        apiKeyInput = ""
-                                        keySavedMessage = "Key cleared"
-                                    },
-                                    border = BorderStroke(1.dp, AgCardBorder),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Text("Clear", fontFamily = googleSans, color = AgForeground)
-                                }
-                            }
-                            if (keySavedMessage != null) {
+                if (onCodeSyntaxThemeChange != null) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = AgCard,
+                        border = BorderStroke(1.dp, AgCardBorder)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.Key,
+                                    contentDescription = null,
+                                    tint = AgAccentBlue,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = keySavedMessage!!,
-                                    color = AgSuccess,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans)
+                                    text = "Code Block Theme",
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontFamily = googleSans,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = Color.White
                                 )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf("Default", "GitHub Dark", "One Dark", "Monokai").forEach { theme ->
+                                    val selected = codeSyntaxTheme == theme
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (selected) AgAccentBlue.copy(alpha = 0.2f) else AgMutedSurface,
+                                        border = BorderStroke(1.dp, if (selected) AgAccentBlue else AgCardBorder),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { onCodeSyntaxThemeChange.invoke(theme) }
+                                    ) {
+                                        Text(
+                                            text = theme.replace(" ", "\n"),
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = googleSans,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                            ),
+                                            color = if (selected) Color.White else AgForeground,
+                                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -801,8 +741,338 @@ fun SettingsScreen(
                     }
                 }
 
+                // Card 3.5: Testing & Emulation
+                if (onLayoutEmulationChange != null || onTestNotification != null) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = AgCard,
+                        border = BorderStroke(1.dp, AgCardBorder)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Testing & Emulation",
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontFamily = googleSans,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = Color.White
+                            )
+                            if (onLayoutEmulationChange != null) {
+                                Text(
+                                    text = "Display Layout Emulation",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                    color = AgMutedText
+                                )
+                                Text(
+                                    text = "Auto switches to Tablet in landscape and Phone in portrait.",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                    color = AgSubtleText
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf("Auto", "Phone", "Foldable", "Tablet").forEach { mode ->
+                                        val selected = layoutEmulation == mode
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (selected) AgAccentBlue.copy(alpha = 0.2f) else AgMutedSurface,
+                                            border = BorderStroke(1.dp, if (selected) AgAccentBlue else AgCardBorder),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clickable { onLayoutEmulationChange.invoke(mode) }
+                                        ) {
+                                            Text(
+                                                text = mode,
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = googleSans,
+                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                                ),
+                                                color = if (selected) Color.White else AgForeground,
+                                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (onTestNotification != null) {
+                                    OutlinedButton(
+                                        onClick = { onTestNotification.invoke() },
+                                        border = BorderStroke(1.dp, AgCardBorder),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Test Alert", fontFamily = googleSans, color = AgForeground, fontSize = 12.sp)
+                                    }
+                                }
+                                if (onTestShareSheet != null) {
+                                    OutlinedButton(
+                                        onClick = { onTestShareSheet.invoke() },
+                                        border = BorderStroke(1.dp, AgCardBorder),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Test Share", fontFamily = googleSans, color = AgForeground, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                            if (onToggleKeepAliveService != null) {
+                                OutlinedButton(
+                                    onClick = { onToggleKeepAliveService.invoke() },
+                                    border = BorderStroke(1.dp, AgCardBorder),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Toggle Keep-Alive Notification / QS Tile", fontFamily = googleSans, color = AgForeground, fontSize = 12.sp)
+                                }
+                            }
+                            if (onEmulateLegacyVersionChange != null) {
+                                HorizontalDivider(color = AgCardBorder, thickness = 1.dp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                        Text(
+                                            text = "Emulate Older Version (2.32.1)",
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontFamily = googleSans,
+                                                fontWeight = FontWeight.Medium
+                                            ),
+                                            color = Color.White
+                                        )
+                                        Text(
+                                            text = "Tricks the app into thinking an older runtime is installed to test the update prompt.",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans),
+                                            color = AgMutedText
+                                        )
+                                    }
+                                    Switch(
+                                        checked = emulateLegacyVersion,
+                                        onCheckedChange = { onEmulateLegacyVersionChange.invoke(it) },
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color.White,
+                                            checkedTrackColor = AgAccentBlue,
+                                            uncheckedThumbColor = AgMutedText,
+                                            uncheckedTrackColor = AgSecondary
+                                        )
+                                    )
+                                }
+                            }
+                            if (onDowngradeToLegacyClick != null) {
+                                OutlinedButton(
+                                    onClick = { onDowngradeToLegacyClick.invoke() },
+                                    enabled = !isUpdatingBackend,
+                                    border = BorderStroke(1.dp, AgCardBorder),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = if (isUpdatingBackend) "Switching runtime..." else "Downgrade to 2.32.1 (Google Archive)",
+                                        fontFamily = googleSans,
+                                        color = AgForeground,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Card 4: Storage & Cache
+                var cacheMb by remember { mutableStateOf<Double?>(null) }
+                var filesMb by remember { mutableStateOf<Double?>(null) }
+                var cacheClearedMsg by remember { mutableStateOf<String?>(null) }
+                androidx.compose.runtime.LaunchedEffect(Unit) {
+                    withContext(Dispatchers.IO) {
+                        fun dirSize(f: File): Long = if (!f.exists()) 0L else if (f.isFile) f.length() else (f.listFiles()?.sumOf { dirSize(it) } ?: 0L)
+                        cacheMb = dirSize(context.cacheDir) / (1024.0 * 1024.0)
+                        filesMb = dirSize(context.filesDir) / (1024.0 * 1024.0)
+                    }
+                }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = AgCard,
+                    border = BorderStroke(1.dp, AgCardBorder)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Storage & Cache",
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontFamily = googleSans,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = Color.White
+                            )
+                            Text(
+                                text = if (cacheMb != null && filesMb != null) {
+                                    String.format("Cache %.1f MB • Data %.0f MB", cacheMb, filesMb)
+                                } else "Calculating...",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                color = AgMutedText
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+                                    withContext(Dispatchers.Main) {
+                                        cacheMb = 0.0
+                                        cacheClearedMsg = "Temporary caches cleared"
+                                    }
+                                }
+                            },
+                            border = BorderStroke(1.dp, AgCardBorder),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AgForeground),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Clear Safe Caches", fontFamily = googleSans)
+                        }
+                        if (cacheClearedMsg != null) {
+                            Text(
+                                text = cacheClearedMsg!!,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                color = AgSuccess
+                            )
+                        }
+                    }
+                }
+
+                // Card 5: Diagnostics & Logs
+                var showLogs by remember { mutableStateOf(false) }
+                var logLines by remember { mutableStateOf("") }
+                var logsCopiedMsg by remember { mutableStateOf<String?>(null) }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = AgCard,
+                    border = BorderStroke(1.dp, AgCardBorder)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showLogs = !showLogs
+                                    if (showLogs && logLines.isBlank()) {
+                                        scope.launch(Dispatchers.IO) {
+                                            val out = runCatching {
+                                                ProcessBuilder("logcat", "-d", "-t", "60")
+                                                    .redirectErrorStream(true)
+                                                    .start()
+                                                    .inputStream.bufferedReader().readText()
+                                            }.getOrElse { "Unable to read logcat: ${it.message}" }
+                                            withContext(Dispatchers.Main) { logLines = out }
+                                        }
+                                    }
+                                },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Diagnostics & Logs",
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontFamily = googleSans,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = Color.White
+                            )
+                            Text(
+                                text = if (showLogs) "Hide" else "Show",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                color = AgAccentBlue
+                            )
+                        }
+                        if (showLogs) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        logsCopiedMsg = null
+                                        scope.launch(Dispatchers.IO) {
+                                            val out = runCatching {
+                                                ProcessBuilder("logcat", "-d", "-t", "60")
+                                                    .redirectErrorStream(true)
+                                                    .start()
+                                                    .inputStream.bufferedReader().readText()
+                                            }.getOrElse { "Unable to read logcat: ${it.message}" }
+                                            withContext(Dispatchers.Main) { logLines = out }
+                                        }
+                                    },
+                                    border = BorderStroke(1.dp, AgCardBorder),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Refresh", fontFamily = googleSans, color = AgForeground)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Antigravity Logs", logLines))
+                                        logsCopiedMsg = "Logs copied"
+                                    },
+                                    border = BorderStroke(1.dp, AgCardBorder),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Copy Logs", fontFamily = googleSans, color = AgForeground)
+                                }
+                            }
+                            if (logsCopiedMsg != null) {
+                                Text(
+                                    text = logsCopiedMsg!!,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                    color = AgSuccess
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = AgMutedSurface,
+                                border = BorderStroke(1.dp, AgCardBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = logLines.ifBlank { "Loading logs..." },
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp
+                                    ),
+                                    color = AgForeground,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Text(
-                    text = "Antigravity for Android • v1.1.0",
+                    text = "Antigravity for Android • v1.2.0",
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
                     color = AgSubtleText,
                     modifier = Modifier

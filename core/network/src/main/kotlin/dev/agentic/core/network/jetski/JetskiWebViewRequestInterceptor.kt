@@ -215,7 +215,15 @@ class JetskiWebViewRequestInterceptor(
             mimeType = cleanMime,
             encoding = charsetEncoding,
             headers = defaultSecurityHeaders() + mapOf(
-                "Cache-Control" to if (cleanMime == "text/html") "no-store" else "public, max-age=3600"
+                "Cache-Control" to if (
+                    cleanMime == "text/html" ||
+                    cleanMime == "application/javascript" ||
+                    cleanMime == "text/css"
+                ) {
+                    "no-store"
+                } else {
+                    "public, max-age=3600"
+                }
             ),
             body = asset.bytes
         )

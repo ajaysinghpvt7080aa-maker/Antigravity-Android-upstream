@@ -90,7 +90,11 @@ import dev.agentic.core.network.hub.LocalBackendLifecycleManager
 import dev.agentic.core.network.hub.BackendMode
 import dev.agentic.core.network.jetski.LanguageServerGrpcWebHandler
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
+import androidx.compose.foundation.layout.union
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -114,6 +118,9 @@ fun JetskiWebViewHost(
     remoteHostUrl: String? = null,
     backendLifecycleManager: LocalBackendLifecycleManager? = null,
     rpcHandler: LanguageServerGrpcWebHandler? = null,
+    codeSyntaxTheme: String = "Default",
+    layoutEmulation: String = "Auto",
+    reloadSignal: Int = 0,
     onOpenHostControls: () -> Unit,
     onSwitchToFallbackMode: () -> Unit,
     modifier: Modifier = Modifier
@@ -136,6 +143,15 @@ fun JetskiWebViewHost(
     var isDarkTheme by remember { mutableStateOf(true) }
     var decoratorActive by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    androidx.compose.runtime.LaunchedEffect(reloadSignal, webViewRef) {
+        if (reloadSignal > 0 && webViewRef != null) {
+            webViewRef?.clearCache(true)
+            webViewRef?.loadUrl(targetUrl)
+        }
+    }
+    var isAppInForeground by remember { mutableStateOf(true) }
+    var activeAgentCount by remember { mutableStateOf(0) }
+    val lastFinishedNotifByCascade = remember { java.util.concurrent.ConcurrentHashMap<String, Long>() }
 
     var pendingFilePathCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
     var pendingPermissionRequest by remember { mutableStateOf<PermissionRequest?>(null) }
@@ -271,6 +287,10 @@ fun JetskiWebViewHost(
                 object {
                     @JavascriptInterface
                     fun triggerHaptic(type: String) {
+                        if (type.equals("click_sound", ignoreCase = true) || type.equals("sound", ignoreCase = true)) {
+                            post { playSoundEffect(android.view.SoundEffectConstants.CLICK) }
+                            return
+                        }
                         val hapticType = when (type.lowercase()) {
                             "light", "tick" -> dev.agentic.core.designsystem.HapticEngine.HapticType.LIGHT_TICK
                             "heavy", "snap" -> dev.agentic.core.designsystem.HapticEngine.HapticType.HEAVY_SNAP
@@ -473,6 +493,15 @@ fun JetskiWebViewHost(
                                     body.startsWith("Agent finished") ||
                                     title == "Antigravity" ||
                                     title == "Jetski"
+                                if (isAgentFinished && isAppInForeground) {
+                                    return@Thread
+                                }
+                                if (isAgentFinished && cascadeId.isNotBlank()) {
+                                    val now = System.currentTimeMillis()
+                                    val prev = lastFinishedNotifByCascade[cascadeId] ?: 0L
+                                    if (now - prev < 3000L) return@Thread
+                                    lastFinishedNotifByCascade[cascadeId] = now
+                                }
                                 var resolvedTitle = title
                                 var resolvedBody = body
                                 if (cascadeId.isNotBlank() && isAgentFinished) {
@@ -487,10 +516,11 @@ fun JetskiWebViewHost(
                                 val notificationManager = ContextCompat.getSystemService(context, NotificationManager::class.java)
                                 if (notificationManager != null) {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                        val chId = if (silent) "antigravity_notifications" else "antigravity_alerts_v2"
                                         val channel = NotificationChannel(
-                                            "antigravity_notifications",
+                                            chId,
                                             "Antigravity Alerts",
-                                            if (silent) NotificationManager.IMPORTANCE_LOW else NotificationManager.IMPORTANCE_DEFAULT
+                                            if (silent) NotificationManager.IMPORTANCE_LOW else NotificationManager.IMPORTANCE_HIGH
                                         )
                                         notificationManager.createNotificationChannel(channel)
                                     }
@@ -504,7 +534,8 @@ fun JetskiWebViewHost(
                                         intent,
                                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                                     )
-                                    val notification = NotificationCompat.Builder(context, "antigravity_notifications")
+                                    val chId = if (silent) "antigravity_notifications" else "antigravity_alerts_v2"
+                                    val notification = NotificationCompat.Builder(context, chId)
                                         .setSmallIcon(android.R.drawable.ic_dialog_info)
                                         .setContentTitle(resolvedTitle)
                                         .setContentText(resolvedBody)
@@ -657,8 +688,18 @@ fun JetskiWebViewHost(
 
                     @JavascriptInterface
                     fun updateActiveAgentCount(count: Int) {
+                        activeAgentCount = count.coerceAtLeast(0)
                         Log.d("JetskiWebViewHost", "Active agent count updated: $count")
                     }
+
+                    @JavascriptInterface
+                    fun isAppInForeground(): Boolean = isAppInForeground
+
+                    @JavascriptInterface
+                    fun getCodeSyntaxTheme(): String = codeSyntaxTheme
+
+                    @JavascriptInterface
+                    fun getLayoutEmulation(): String = layoutEmulation
 
                     @JavascriptInterface
                     fun getStreamProxyPort(): Int {
@@ -690,6 +731,13 @@ fun JetskiWebViewHost(
                     fun getStoredDeepLink(): String {
                         val pending = dev.agentic.workspace.MainActivity.pendingDeepLink
                         dev.agentic.workspace.MainActivity.pendingDeepLink = null
+                        return pending ?: ""
+                    }
+
+                    @JavascriptInterface
+                    fun getPendingShareText(): String {
+                        val pending = dev.agentic.workspace.MainActivity.pendingShareText
+                        dev.agentic.workspace.MainActivity.pendingShareText = null
                         return pending ?: ""
                     }
 
@@ -1150,6 +1198,7 @@ fun JetskiWebViewHost(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
+                    isAppInForeground = true
                     awaitingExternalOAuth = false
                     webView.onResume()
                     webView.resumeTimers()
@@ -1171,7 +1220,10 @@ fun JetskiWebViewHost(
                         }, 350L)
                     }
                 }
-                Lifecycle.Event.ON_PAUSE -> if (!awaitingExternalOAuth) webView.onPause()
+                Lifecycle.Event.ON_PAUSE -> {
+                    isAppInForeground = false
+                    if (!awaitingExternalOAuth && activeAgentCount == 0) webView.onPause()
+                }
                 Lifecycle.Event.ON_DESTROY -> {
                     webView.stopLoading()
                     webView.destroy()
@@ -1209,6 +1261,21 @@ fun JetskiWebViewHost(
         }
     }
 
+    androidx.compose.runtime.LaunchedEffect(codeSyntaxTheme, webView) {
+        webView.evaluateJavascript(
+            "window.__agyApplyCodeTheme?.(${JSONObject.quote(codeSyntaxTheme)});",
+            null
+        )
+    }
+
+    val currentOrientation = androidx.compose.ui.platform.LocalConfiguration.current.orientation
+    androidx.compose.runtime.LaunchedEffect(layoutEmulation, currentOrientation, webView) {
+        webView.evaluateJavascript(
+            "window.__agyApplyLayoutEmulation?.(${JSONObject.quote(layoutEmulation)});",
+            null
+        )
+    }
+
     // Forward incoming antigravity:// deep links (e.g. customization OAuth callbacks) to Jetski Web
     androidx.compose.runtime.LaunchedEffect(webView) {
         dev.agentic.workspace.MainActivity.deepLinkFlow.collect { url ->
@@ -1225,44 +1292,116 @@ fun JetskiWebViewHost(
         }
     }
 
+    // Forward incoming ACTION_SEND shared text to Jetski Web chat input
+    androidx.compose.runtime.LaunchedEffect(webView) {
+        dev.agentic.workspace.MainActivity.shareTextFlow.collect { sharedText ->
+            if (sharedText.isNotBlank()) {
+                if (!isPageLoading && decoratorActive) {
+                    dev.agentic.workspace.MainActivity.pendingShareText = null
+                }
+                kotlinx.coroutines.delay(180)
+                webView.evaluateJavascript(
+                    "window.__agyReceiveShare?.(${JSONObject.quote(sharedText)});",
+                    null
+                )
+            }
+        }
+    }
+
+    var isFoldedPreview by remember(layoutEmulation) { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(isFoldedPreview, layoutEmulation, webView) {
+        webView.evaluateJavascript(
+            "window.__agyApplyLayoutEmulation?.(${JSONObject.quote(layoutEmulation)}, $isFoldedPreview);",
+            null
+        )
+    }
+
     val hostBackgroundColor = if (isDarkTheme) Color(0xFF000000) else Color(0xFFFFFFFF)
+    val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    val imeTargetInsets = WindowInsets.imeAnimationTarget
+    val navInsets = WindowInsets.navigationBars
 
     Column(
         modifier = modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.imeAnimationTarget)
             .background(hostBackgroundColor)
-            .windowInsetsPadding(WindowInsets.navigationBars)
+            .windowInsetsPadding(imeTargetInsets.union(navInsets))
     ) {
         // Main WebView + Loading / Error Overlay
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .weight(1f)
-                .background(hostBackgroundColor)
+                .graphicsLayer {
+                    val navPx = navInsets.getBottom(density)
+                    val curImePx = (imeInsets.getBottom(density) - navPx).coerceAtLeast(0)
+                    val tgtImePx = (imeTargetInsets.getBottom(density) - navPx).coerceAtLeast(0)
+                    translationY = (tgtImePx - curImePx).toFloat()
+                }
+                .background(if (layoutEmulation == "Foldable") Color(0xFF0A0A0A) else hostBackgroundColor),
+            contentAlignment = Alignment.Center
         ) {
-            AndroidView(
-                factory = {
-                    webView.apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                    }
-                },
-                update = { view ->
-                    if (view.layoutParams?.width != ViewGroup.LayoutParams.MATCH_PARENT ||
-                        view.layoutParams?.height != ViewGroup.LayoutParams.MATCH_PARENT
-                    ) {
-                        view.layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                        view.requestLayout()
-                    }
-                },
-                modifier = Modifier.fillMaxSize()
-            )
+            val webContainerModifier = if (layoutEmulation == "Foldable" && isFoldedPreview) {
+                Modifier
+                    .width(380.dp)
+                    .fillMaxSize()
+            } else {
+                Modifier.fillMaxSize()
+            }
+            Box(modifier = webContainerModifier) {
+                AndroidView(
+                    factory = {
+                        webView.apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        }
+                    },
+                    update = { view ->
+                        if (view.layoutParams?.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+                            view.layoutParams?.height != ViewGroup.LayoutParams.MATCH_PARENT
+                        ) {
+                            view.layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            view.requestLayout()
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (layoutEmulation == "Foldable" && !isFoldedPreview) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .width(2.dp)
+                            .fillMaxSize()
+                            .background(Color.White.copy(alpha = 0.08f))
+                    )
+                }
+            }
+
+            if (layoutEmulation == "Foldable") {
+                Surface(
+                    onClick = { isFoldedPreview = !isFoldedPreview },
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xFF1F1F1F).copy(alpha = 0.92f),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF4285F4).copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .padding(top = 6.dp)
+                ) {
+                    Text(
+                        text = if (isFoldedPreview) "Unfold Screen" else "Fold Screen",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    )
+                }
+            }
 
             if (!isHubReady) {
                 val googleSans = remember {

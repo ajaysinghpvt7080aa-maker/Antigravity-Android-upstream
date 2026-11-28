@@ -754,6 +754,31 @@ class ConversationCacheAndQuotaTest {
                 )
                 assertTrue(GrpcWebFrameCodec.extractFirstRequestJson(sumSynth.body).contains("cascade-cloud-1"))
 
+                // 3b. Local (backend=0) ProjectUpdatesStream and JetboxSubscribeToSummaries must NOT duplicate cloud (backend=2) items
+                val localReqBody = GrpcWebFrameCodec.encodeDataFrame("""{"backend":"BACKEND_TYPE_LOCAL"}""")
+                val localProjSynth = proxy.relayRequest(
+                    GrpcWebHttpRequest(
+                        path = "/exa.language_server_pb.LanguageServerService/ProjectUpdatesStream",
+                        headers = mapOf("Content-Type" to "application/connect+json"),
+                        body = localReqBody
+                    )
+                )
+                assertFalse(
+                    "Local ProjectUpdatesStream must not include cloud proj-cloud-99",
+                    localProjSynth.body.toString(Charsets.UTF_8).contains("proj-cloud-99")
+                )
+                val localSumSynth = proxy.relayRequest(
+                    GrpcWebHttpRequest(
+                        path = "/exa.language_server_pb.LanguageServerService/JetboxSubscribeToSummaries",
+                        headers = mapOf("Content-Type" to "application/connect+json"),
+                        body = localReqBody
+                    )
+                )
+                assertFalse(
+                    "Local JetboxSubscribeToSummaries must not duplicate cloud cascade-cloud-1",
+                    localSumSynth.body.toString(Charsets.UTF_8).contains("cascade-cloud-1")
+                )
+
                 // 4. ReadProjects merges cached cloud project even when upstream reports it in notFoundIds
                 val readProjResp = proxy.relayRequest(
                     GrpcWebHttpRequest(

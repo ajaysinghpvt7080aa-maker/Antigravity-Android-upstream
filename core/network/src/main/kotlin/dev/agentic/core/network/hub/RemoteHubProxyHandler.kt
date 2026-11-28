@@ -60,6 +60,12 @@ class RemoteHubProxyHandler(
     private val quotaSnapshotByGroup = ConcurrentHashMap<String, DesktopModelCatalog.ModelQuotaSnapshot>()
 
     @Volatile
+    private var cachedOrchestratorRoleModelIds: List<String> = emptyList()
+
+    @Volatile
+    private var cachedCascadeModelConfig: JsonObject? = null
+
+    @Volatile
     private var streamProxyServer: LocalStreamProxyServer? = null
 
     /**
@@ -375,9 +381,7 @@ class RemoteHubProxyHandler(
 
                 val isLocalBackendReq = backendId == 0
                 val hasCachedSummaries = conversationCache?.getCachedAllSummariesMap(backendId)?.isNotEmpty() == true
-                val hasCachedProjects = conversationCache?.let {
-                    (it.getCachedProjectListIds(backendId) + it.getCachedProjectListIds(2)).isNotEmpty()
-                } == true
+                val hasCachedProjects = conversationCache?.getCachedProjectListIds(backendId)?.isNotEmpty() == true
                 var finalStatusCode = response.code
                 val finalSnapshotBytes = when {
                     request.path.endsWith("/JetboxSubscribeToSummaries") && conversationCache != null &&
@@ -506,7 +510,8 @@ class RemoteHubProxyHandler(
                     val responseBytes = when {
                         response.isSuccessful && request.path.endsWith("/GetUserStatus") ->
                             transformUnaryJsonResponse(rawBytes, respContentType) { root ->
-                                DesktopModelCatalog.augmentUserStatusJson(root, quotaSnapshotByGroup)
+                                val prepared = cacheAndHydrateUserStatusModels(root)
+                                DesktopModelCatalog.augmentUserStatusJson(prepared, quotaSnapshotByGroup) ?: prepared
                             }
 
                         request.path.endsWith("/RetrieveUserQuotaSummary") ->
@@ -702,22 +707,90 @@ class RemoteHubProxyHandler(
         return encodeUnaryLike(fallback, isGrpcWeb)
     }
 
+    private fun extractOrchestratorRoleModelIds(clientModelConfigs: JsonArray?): List<String> {
+        return clientModelConfigs
+            ?.mapNotNull { el ->
+                val obj = el.asObjOrNull() ?: return@mapNotNull null
+                if ((obj["disabled"] as? JsonPrimitive)?.content == "true") return@mapNotNull null
+                val label = obj["label"].asStrOrNull().orEmpty()
+                if (label.startsWith("Orchestrator", ignoreCase = true)) return@mapNotNull null
+                val modelId = obj["modelId"].asStrOrNull()?.takeIf { it.isNotBlank() }
+                    ?: obj["modelOrAlias"].asObjOrNull()?.get("model").asStrOrNull()
+                    ?: return@mapNotNull null
+                if (modelId == "gemini-pro-coordinator" ||
+                    modelId == "gemini-pro-orchestrator" ||
+                    modelId.startsWith("gemini-pro-orchestrator-")
+                ) {
+                    return@mapNotNull null
+                }
+                modelId.replace(Regex("-(low|medium|high|xhigh|max)$"), "")
+            }
+            ?.distinct()
+            .orEmpty()
+    }
+
+    private fun cacheAndHydrateUserStatusModels(root: JsonObject): JsonObject {
+        val userStatus = root["userStatus"].asObjOrNull() ?: return root
+        val cascadeConfig = userStatus["cascadeModelConfigData"].asObjOrNull()
+        val liveConfigs = cascadeConfig?.get("clientModelConfigs").asArrOrNull()
+        if (cascadeConfig != null && (liveConfigs?.size ?: 0) >= 3) {
+            cachedCascadeModelConfig = cascadeConfig
+            val roleIds = extractOrchestratorRoleModelIds(liveConfigs)
+            if (roleIds.isNotEmpty()) {
+                cachedOrchestratorRoleModelIds = roleIds
+            }
+            conversationCache?.cacheUserStatusModelData(cascadeConfig, roleIds)
+            return root
+        }
+        val fallbackConfig = cachedCascadeModelConfig ?: conversationCache?.getCachedCascadeModelConfig()
+            ?: return root
+        val updatedUserStatus = buildJsonObject {
+            userStatus.forEach { (k, v) ->
+                if (k == "cascadeModelConfigData") put(k, fallbackConfig) else put(k, v)
+            }
+            if (!userStatus.containsKey("cascadeModelConfigData")) {
+                put("cascadeModelConfigData", fallbackConfig)
+            }
+        }
+        return buildJsonObject {
+            root.forEach { (k, v) ->
+                if (k == "userStatus") put(k, updatedUserStatus) else put(k, v)
+            }
+        }
+    }
+
     private fun augmentMendelFlagsResponse(rawBytes: ByteArray, contentType: String): ByteArray {
         return transformUnaryJsonResponse(rawBytes, contentType) { root ->
             val expConfig = root["experimentConfig"].asObjOrNull() ?: JsonObject(emptyMap())
             val experiments = expConfig["experiments"].asArrOrNull() ?: buildJsonArray {}
             var hasRemoteAiEnabled = false
+            var hasOrchestratorSelection = false
+            var hasOrchestratorRoles = false
+            val liveUserStatusConfigs = root["userStatus"].asObjOrNull()
+                ?.get("cascadeModelConfigData").asObjOrNull()
+                ?.get("clientModelConfigs").asArrOrNull()
+            val modelIdsForRoles = extractOrchestratorRoleModelIds(liveUserStatusConfigs)
+                .ifEmpty { cachedOrchestratorRoleModelIds }
+                .ifEmpty { conversationCache?.getCachedOrchestratorRoleIds().orEmpty() }
             val updatedExperiments = buildJsonArray {
                 for (el in experiments) {
                     val obj = el.asObjOrNull()
                     val key = obj?.get("keyString").asStrOrNull()
-                    if (key == "enable-remote-ai" && obj != null) {
-                        hasRemoteAiEnabled = true
+                    if ((key == "enable-remote-ai" || key == "enable-orchestrator-model-selection" || key == "orchestrator-model-roles") && obj != null) {
+                        if (key == "enable-remote-ai") hasRemoteAiEnabled = true
+                        if (key == "enable-orchestrator-model-selection") hasOrchestratorSelection = true
+                        if (key == "orchestrator-model-roles") hasOrchestratorRoles = true
                         val patched = buildJsonObject {
                             obj.forEach { (k, v) -> if (k != "disabled") put(k, v) }
                             put("disabled", false)
                             if (!obj.containsKey("source")) {
                                 put("source", "EXPERIMENT_SOURCE_LANGUAGE_SERVER")
+                            }
+                            if (key == "orchestrator-model-roles" && obj["stringValue"].asStrOrNull().isNullOrBlank() && modelIdsForRoles.isNotEmpty()) {
+                                put("stringValue", buildJsonObject {
+                                    put("orchestrators", buildJsonArray { modelIdsForRoles.forEach { add(JsonPrimitive(it)) } })
+                                    put("executors", buildJsonArray { modelIdsForRoles.forEach { add(JsonPrimitive(it)) } })
+                                }.toString())
                             }
                         }
                         add(patched)
@@ -730,6 +803,24 @@ class RemoteHubProxyHandler(
                         put("keyString", "enable-remote-ai")
                         put("disabled", false)
                         put("source", "EXPERIMENT_SOURCE_LANGUAGE_SERVER")
+                    })
+                }
+                if (!hasOrchestratorSelection) {
+                    add(buildJsonObject {
+                        put("keyString", "enable-orchestrator-model-selection")
+                        put("disabled", false)
+                        put("source", "EXPERIMENT_SOURCE_LANGUAGE_SERVER")
+                    })
+                }
+                if (!hasOrchestratorRoles && modelIdsForRoles.isNotEmpty()) {
+                    add(buildJsonObject {
+                        put("keyString", "orchestrator-model-roles")
+                        put("disabled", false)
+                        put("source", "EXPERIMENT_SOURCE_LANGUAGE_SERVER")
+                        put("stringValue", buildJsonObject {
+                            put("orchestrators", buildJsonArray { modelIdsForRoles.forEach { add(JsonPrimitive(it)) } })
+                            put("executors", buildJsonArray { modelIdsForRoles.forEach { add(JsonPrimitive(it)) } })
+                        }.toString())
                     })
                 }
             }
@@ -762,11 +853,39 @@ class RemoteHubProxyHandler(
             } else {
                 if (backendId == 0) {
                     cache.updateFromSummariesMap(updates)
+                } else {
+                    cache.removeZeroProjectEntries(updates.keys)
                 }
                 cache.cacheAllSummariesMap(updates, backendId)
                 updates
             }
-            val merged = if (includeZeroProjectCache) cache.mergeIntoSummariesMap(effective) else effective
+            val merged = if (includeZeroProjectCache) {
+                val cloudMap = cache.getCachedAllSummariesMap(2)
+                val cloudIds = cloudMap?.keys.orEmpty()
+                val remoteIds = cache.getRemoteProjectIds()
+                val cloudProjectTitlePairs = cloudMap?.values?.mapNotNull { el ->
+                    val obj = el.asObjOrNull() ?: return@mapNotNull null
+                    val projId = obj["trajectoryMetadata"]?.asObjOrNull()?.get("projectId").asStrOrNull()
+                        ?: return@mapNotNull null
+                    val title = obj["summary"].asStrOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return@mapNotNull null
+                    projId to title
+                }?.toSet().orEmpty()
+                val rawMerged = cache.mergeIntoSummariesMap(effective)
+                buildJsonObject {
+                    rawMerged.forEach { (k, v) ->
+                        val obj = v.asObjOrNull()
+                        val projId = obj?.get("trajectoryMetadata")?.asObjOrNull()?.get("projectId").asStrOrNull()
+                        val title = obj?.get("summary")?.asStrOrNull()?.trim()
+                        val dupCloudTitle = projId != null && title != null && (projId to title) in cloudProjectTitlePairs
+                        if (k !in cloudIds && (projId == null || projId !in remoteIds) && !dupCloudTitle) {
+                            put(k, v)
+                        }
+                    }
+                }
+            } else {
+                effective
+            }
             buildJsonObject {
                 root.forEach { (k, v) ->
                     if (k == "updates") put(k, merged) else put(k, v)
@@ -792,7 +911,7 @@ class RemoteHubProxyHandler(
             if (nonOutsideIds.isNotEmpty()) {
                 cache.cacheProjectListIds(ids, backendId)
             }
-            val cachedIds = (cache.getCachedProjectListIds(backendId) + cache.getCachedProjectListIds(2))
+            val cachedIds = cache.getCachedProjectListIds(backendId)
                 .distinct()
                 .filter { !cache.isSidecarProjectId(it) }
             val mergedIds = (cachedIds + cleanIds).distinct()
@@ -886,6 +1005,17 @@ class RemoteHubProxyHandler(
 
     private fun transformAllTrajectoriesWithCache(rawBytes: ByteArray, contentType: String, httpSuccess: Boolean): ByteArray {
         val cache = conversationCache ?: return rawBytes
+        val cloudMap = cache.getCachedAllSummariesMap(2)
+        val cloudIds = cloudMap?.keys.orEmpty()
+        val remoteIds = cache.getRemoteProjectIds()
+        fun filterLocalCollisions(rawMerged: JsonObject): JsonObject = buildJsonObject {
+            rawMerged.forEach { (k, v) ->
+                val projId = v.asObjOrNull()?.get("trajectoryMetadata")?.asObjOrNull()?.get("projectId").asStrOrNull()
+                if (k !in cloudIds && (projId == null || projId !in remoteIds)) {
+                    put(k, v)
+                }
+            }
+        }
         val extracted = if (httpSuccess) extractUnaryJsonOrNull(rawBytes, contentType) else null
         if (extracted != null) {
             val summaries = extracted.first["trajectorySummaries"].asObjOrNull() ?: JsonObject(emptyMap())
@@ -896,7 +1026,7 @@ class RemoteHubProxyHandler(
                 cache.cacheAllSummariesMap(summaries)
                 summaries
             }
-            val merged = cache.mergeIntoSummariesMap(effective)
+            val merged = filterLocalCollisions(cache.mergeIntoSummariesMap(effective))
             val updated = buildJsonObject {
                 extracted.first.forEach { (k, v) ->
                     if (k == "trajectorySummaries") put(k, merged) else put(k, v)
@@ -905,7 +1035,7 @@ class RemoteHubProxyHandler(
             }
             return encodeUnaryLike(updated, extracted.second)
         }
-        val cachedAll = cache.mergeIntoSummariesMap(cache.getCachedAllSummariesMap() ?: JsonObject(emptyMap()))
+        val cachedAll = filterLocalCollisions(cache.mergeIntoSummariesMap(cache.getCachedAllSummariesMap() ?: JsonObject(emptyMap())))
         if (cachedAll.isNotEmpty()) {
             val isGrpcWeb = contentType.contains("grpc-web", ignoreCase = true) || (rawBytes.isNotEmpty() && rawBytes[0] == 0.toByte())
             return encodeUnaryLike(buildJsonObject { put("trajectorySummaries", cachedAll) }, isGrpcWeb)

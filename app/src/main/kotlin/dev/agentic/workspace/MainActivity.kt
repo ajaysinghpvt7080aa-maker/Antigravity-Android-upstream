@@ -38,6 +38,12 @@ class MainActivity : ComponentActivity() {
             replay = 1,
             extraBufferCapacity = 4
         )
+        @Volatile
+        var pendingShareText: String? = null
+        val shareTextFlow = kotlinx.coroutines.flow.MutableSharedFlow<String>(
+            replay = 1,
+            extraBufferCapacity = 4
+        )
     }
 
     private val TAG = "MainActivity"
@@ -140,7 +146,7 @@ class MainActivity : ComponentActivity() {
 
         val bundledFile = File(filesDir, "jetski-bundle.zip")
         val assetLen = runCatching { assets.openFd("jetski-bundle.zip").length }.getOrDefault(-1L)
-        if (!bundledFile.exists() || bundledFile.length() == 0L || (assetLen > 0L && bundledFile.length() != assetLen)) {
+        if (assetLen > 0L && (!bundledFile.exists() || bundledFile.length() == 0L || bundledFile.length() != assetLen)) {
             try {
                 assets.open("jetski-bundle.zip").use { input ->
                     bundledFile.outputStream().use { output ->
@@ -168,10 +174,17 @@ class MainActivity : ComponentActivity() {
             candidateDiscoveryFiles = candidateFiles
         ).also {
             it.initializeFromStorage()
-            if (it.currentBundle() == null && provisioningManager.isProvisioned()) {
-                runCatching {
-                    provisioningManager.backendBinary.inputStream().use { stream ->
-                        it.importBundleFromStream(stream, provisioningManager.backendBinary.name)
+            val bundleSourceFile = File(filesDir, "jetski-bundle.source")
+            if (provisioningManager.isProvisioned()) {
+                val expectedSourceTag = "${provisioningManager.backendBinary.length()}:${provisioningManager.backendBinary.lastModified()}"
+                val currentSourceTag = runCatching { bundleSourceFile.readText().trim() }.getOrNull()
+                if (it.currentBundle() == null || currentSourceTag != expectedSourceTag) {
+                    runCatching {
+                        provisioningManager.backendBinary.inputStream().use { stream ->
+                            it.importBundleFromStream(stream, provisioningManager.backendBinary.name)
+                        }
+                        bundleSourceFile.writeText(expectedSourceTag)
+                        Log.i(TAG, "Synchronized jetski-bundle.zip from provisioned backend ($expectedSourceTag)")
                     }
                 }
             }
@@ -208,8 +221,7 @@ class MainActivity : ComponentActivity() {
                     triggerInitialSessionSync(syncManager)
                 } else if (result.isFailure) {
                     val err = result.exceptionOrNull()
-                    Log.w(TAG, "Backend start failed (${err?.message}); automatically falling back to in-app Gemini handler")
-                    rpcHandler.setBackendMode(BackendMode.LOCAL_GEMINI_FALLBACK)
+                    Log.w(TAG, "Backend start failed (${err?.message}); keeping standalone backend mode")
                 }
             }
         }
@@ -268,6 +280,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleDeepLink(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND) {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+            val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()
+            val combined = listOfNotNull(
+                subject?.takeIf { it.isNotBlank() },
+                sharedText?.takeIf { it.isNotBlank() }
+            ).joinToString("\n")
+            if (combined.isNotBlank()) {
+                Log.i(TAG, "Received ACTION_SEND text (${combined.length} chars)")
+                pendingShareText = combined
+                shareTextFlow.tryEmit(combined)
+            }
+            return
+        }
         val uri = intent?.data ?: return
         val fullUri = uri.toString()
         Log.i(TAG, "Received deep-link URI: ${uri.scheme}://${uri.host}${uri.path}")

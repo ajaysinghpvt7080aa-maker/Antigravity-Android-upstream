@@ -5,11 +5,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -26,6 +28,11 @@ class BackendKeepAliveService : Service() {
         private const val TAG = "BackendKeepAliveService"
         private const val CHANNEL_ID = "antigravity_backend_keepalive"
         private const val NOTIFICATION_ID = 4201
+        const val ACTION_STOP_SERVICE = "dev.agentic.workspace.action.STOP_KEEPALIVE"
+
+        @Volatile
+        var isServiceRunning: Boolean = false
+            private set
 
         fun start(context: Context) {
             try {
@@ -48,6 +55,14 @@ class BackendKeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP_SERVICE) {
+            isServiceRunning = false
+            requestTileUpdate()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         ensureNotificationChannel()
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -59,7 +74,24 @@ class BackendKeepAliveService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
-        return START_NOT_STICKY
+        isServiceRunning = true
+        requestTileUpdate()
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        isServiceRunning = false
+        requestTileUpdate()
+        super.onDestroy()
+    }
+
+    private fun requestTileUpdate() {
+        try {
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, BackendQuickSettingsTileService::class.java)
+            )
+        } catch (_: Exception) {}
     }
 
     private fun ensureNotificationChannel() {
@@ -87,6 +119,17 @@ class BackendKeepAliveService : Service() {
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+
+        val stopIntent = Intent(this, BackendKeepAliveService::class.java).apply {
+            action = ACTION_STOP_SERVICE
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Antigravity Workspace")
             .setContentText("Local engine & authentication active")
@@ -94,6 +137,8 @@ class BackendKeepAliveService : Service() {
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(pendingIntent)
+            .addAction(0, "Open", pendingIntent)
+            .addAction(0, "Stop", stopPendingIntent)
             .build()
     }
 }

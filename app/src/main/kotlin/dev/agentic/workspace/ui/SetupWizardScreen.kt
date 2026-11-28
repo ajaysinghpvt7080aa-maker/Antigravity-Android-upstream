@@ -152,6 +152,11 @@ fun SetupWizardScreen(
                     IllegalStateException("Failed to extract valid web UI from binary: $res")
                 )
             }
+            runCatching {
+                File(context.filesDir, "jetski-bundle.source").writeText(
+                    "${binaryFile.length()}:${binaryFile.lastModified()}"
+                )
+            }
             modeManager.switchToMode(FrontendUiMode.IMPORTED_JETSKI_WEB)
             rpcHandler?.setBackendMode(BackendMode.STANDALONE_IN_APP_BACKEND)
 

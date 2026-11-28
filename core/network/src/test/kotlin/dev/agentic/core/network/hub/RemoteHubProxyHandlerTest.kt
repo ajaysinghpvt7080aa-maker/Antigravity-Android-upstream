@@ -322,6 +322,30 @@ class RemoteHubProxyHandlerTest {
     }
 
     @Test
+    fun `augmentUserStatusJson preserves full live 2_35_2 catalog without injecting legacy separate models`() {
+        val live2352 = kotlinx.serialization.json.Json.parseToJsonElement(
+            """
+            {
+              "userStatus": {
+                "cascadeModelConfigData": {
+                  "clientModelConfigs": [
+                    { "label": "Orchestra", "modelOrAlias": { "model": "MODEL_ORCHESTRA" } },
+                    { "label": "Gemini 3.8 Flash", "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M318" } },
+                    { "label": "Claude 5.5", "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M401" } }
+                  ]
+                }
+              }
+            }
+            """.trimIndent()
+        ).let { it as kotlinx.serialization.json.JsonObject }
+
+        val augmented = DesktopModelCatalog.augmentUserStatusJson(live2352)!!
+        val augmentedStr = augmented.toString()
+        assertTrue("Must keep Orchestra", augmentedStr.contains("\"MODEL_ORCHESTRA\""))
+        assertFalse("Should not inject separate legacy Low/Medium/High entries", augmentedStr.contains("Gemini 4 Argon (Low)"))
+    }
+
+    @Test
     fun `relayRequest preserves live quota groups and guarantees all 3 desktop usage groups`() = runBlocking {
         val server = mockServer ?: error("Server not started")
         val upstreamQuotaJson = """

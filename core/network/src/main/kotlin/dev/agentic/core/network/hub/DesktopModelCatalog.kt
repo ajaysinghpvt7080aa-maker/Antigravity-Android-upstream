@@ -245,6 +245,13 @@ object DesktopModelCatalog {
             }
         }
 
+        // When the live language_server (e.g. 2.35.2+) already returns a full model catalog,
+        // preserve its exact clientModelConfigs and clientModelSorts without re-injecting legacy
+        // separate DESKTOP_MODELS variants (which would undo server-side merged Orchestra/model groups).
+        if (existingConfigs.size >= 3) {
+            return root
+        }
+
         val hasLiveCarbonVariant = existingConfigs.any { el ->
             el.jsonObject["label"]?.jsonPrimitive?.content?.startsWith("Gemini 4 Carbon", ignoreCase = true) == true
         }

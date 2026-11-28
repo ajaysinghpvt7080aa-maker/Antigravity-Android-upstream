@@ -2,6 +2,7 @@ package dev.agentic.workspace.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.statusBars
@@ -20,10 +22,14 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -36,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,13 +75,16 @@ import dev.agentic.core.data.ProjectRepository
 import dev.agentic.core.model.Message
 import dev.agentic.core.model.Role
 import dev.agentic.core.network.hub.BackendMode
+import dev.agentic.core.network.hub.BackendProvisioningManager
 import dev.agentic.core.network.hub.HubConnectionState
 import dev.agentic.core.network.hub.LocalBackendLifecycleManager
 import dev.agentic.core.network.hub.RemoteHubConnectionManager
+import dev.agentic.core.network.jetski.BundleValidationResult
 import dev.agentic.core.network.jetski.FrontendUiMode
 import dev.agentic.core.network.jetski.JetskiFrontendModeManager
 import dev.agentic.core.network.jetski.JetskiWebViewRequestInterceptor
 import dev.agentic.core.network.jetski.LanguageServerGrpcWebHandler
+import java.io.File
 import dev.agentic.feature.agentmanager.AgentManagerScreen
 import dev.agentic.feature.browser.BrowserScreen
 import dev.agentic.feature.conversations.ConversationsScreen
@@ -157,6 +167,23 @@ fun AppNavigationScaffold(
         androidx.compose.runtime.mutableStateOf(false)
     }
 
+    val hostPrefs = androidx.compose.runtime.remember {
+        context.getSharedPreferences("agy_host_prefs", android.content.Context.MODE_PRIVATE)
+    }
+    var biometricLockEnabled by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(hostPrefs.getBoolean("biometric_lock_enabled", false))
+    }
+    var isAppUnlocked by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(!hostPrefs.getBoolean("biometric_lock_enabled", false))
+    }
+
+    if (biometricLockEnabled && !isAppUnlocked) {
+        BiometricLockOverlay(
+            onUnlocked = { isAppUnlocked = true }
+        )
+        return
+    }
+
     var setupSkipped by androidx.compose.runtime.remember {
         androidx.compose.runtime.mutableStateOf(false)
     }
@@ -164,6 +191,121 @@ fun AppNavigationScaffold(
     var setupCompleted by androidx.compose.runtime.remember {
         androidx.compose.runtime.mutableStateOf(
             provisioningManager?.isProvisioned() == true && hostState.hasValidBundle
+        )
+    }
+
+    var installedBackendVersion by androidx.compose.runtime.remember {
+        mutableStateOf(provisioningManager?.getInstalledBackendVersion())
+    }
+    var bundleReloadSignal by androidx.compose.runtime.remember { mutableIntStateOf(0) }
+    var isUpdatingBackend by androidx.compose.runtime.remember { mutableStateOf(false) }
+    var activeSwitchVersionLabel by androidx.compose.runtime.remember { mutableStateOf(BackendProvisioningManager.TARGET_UPSTREAM_VERSION) }
+    var updateProgressPercent by androidx.compose.runtime.remember { mutableIntStateOf(0) }
+    var updateProgressMessage by androidx.compose.runtime.remember { mutableStateOf("") }
+    var updateErrorMessage by androidx.compose.runtime.remember { mutableStateOf<String?>(null) }
+    var updateBannerDismissed by androidx.compose.runtime.remember { mutableStateOf(false) }
+    var emulateLegacyVersion by androidx.compose.runtime.remember {
+        mutableStateOf(hostPrefs.getBoolean("emulate_legacy_version", false))
+    }
+
+    androidx.compose.runtime.LaunchedEffect(localBackendState, setupCompleted) {
+        if (provisioningManager != null) {
+            installedBackendVersion = withContext(Dispatchers.IO) {
+                provisioningManager.getInstalledBackendVersion()
+            }
+        }
+    }
+
+    val runningLsVersion = (localBackendState as? LocalBackendLifecycleManager.LocalBackendState.Running)
+        ?.lsVersion
+        ?.takeIf { it.isNotBlank() && it != "unknown" }
+    val realInstalledVersion = installedBackendVersion ?: runningLsVersion
+    val effectiveInstalledVersion = if (emulateLegacyVersion) {
+        BackendProvisioningManager.LEGACY_2321_VERSION
+    } else {
+        realInstalledVersion
+    }
+    val activeBackendMode = rpcHandler?.backendMode ?: BackendMode.STANDALONE_IN_APP_BACKEND
+    val isUpdateRequired = activeBackendMode == BackendMode.STANDALONE_IN_APP_BACKEND &&
+        hostState.activeMode != FrontendUiMode.REMOTE_HOST &&
+        provisioningManager?.isProvisioned() == true &&
+        !BackendProvisioningManager.isVersionAtLeast(
+            effectiveInstalledVersion,
+            BackendProvisioningManager.TARGET_UPSTREAM_VERSION
+        )
+
+    val switchRuntimeVersion: (String?, String) -> Unit = { downloadUrlOverride, label ->
+        if (!isUpdatingBackend && provisioningManager != null) {
+            isUpdatingBackend = true
+            activeSwitchVersionLabel = label
+            updateErrorMessage = null
+            updateBannerDismissed = false
+            updateProgressPercent = 5
+            updateProgressMessage = "Stopping backend & fetching v$label..."
+            coroutineScope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        backendLifecycleManager?.stopBackend()
+                    }
+                    val res = provisioningManager.provision(
+                        downloadUrlOverride = downloadUrlOverride,
+                        forceRedownload = true
+                    ) { prog ->
+                        coroutineScope.launch(Dispatchers.Main) {
+                            updateProgressPercent = prog.percent.coerceIn(0, 94)
+                            updateProgressMessage = "${prog.stage}: ${prog.message}"
+                        }
+                    }
+                    if (res.isSuccess) {
+                        val bin = res.getOrThrow()
+                        updateProgressPercent = 96
+                        updateProgressMessage = "Extracting Antigravity $label web UI..."
+                        val importRes = withContext(Dispatchers.IO) {
+                            bin.inputStream().use { stream ->
+                                modeManager.importBundleFromStream(stream, bin.name)
+                            }
+                        }
+                        if (importRes is BundleValidationResult.Valid) {
+                            withContext(Dispatchers.IO) {
+                                File(context.filesDir, "jetski-bundle.source").writeText(
+                                    "${bin.length()}:${bin.lastModified()}"
+                                )
+                                installedBackendVersion = provisioningManager.getInstalledBackendVersion() ?: label
+                            }
+                            if (downloadUrlOverride == null) {
+                                emulateLegacyVersion = false
+                                hostPrefs.edit().putBoolean("emulate_legacy_version", false).apply()
+                            }
+                            modeManager.switchToMode(FrontendUiMode.IMPORTED_JETSKI_WEB)
+                            updateProgressPercent = 99
+                            updateProgressMessage = "Restarting backend v${installedBackendVersion ?: label}..."
+                            backendLifecycleManager?.restartBackend()
+                            bundleReloadSignal += 1
+                        } else {
+                            updateErrorMessage = "Failed to extract web UI bundle: $importRes"
+                        }
+                    } else {
+                        updateErrorMessage = res.exceptionOrNull()?.message ?: "Download failed"
+                    }
+                } catch (e: Exception) {
+                    updateErrorMessage = e.message ?: "Runtime switch failed"
+                } finally {
+                    isUpdatingBackend = false
+                }
+            }
+        }
+    }
+
+    val performUpdateToLatest: () -> Unit = {
+        switchRuntimeVersion(null, BackendProvisioningManager.TARGET_UPSTREAM_VERSION)
+    }
+
+    val performDowngradeToLegacy: () -> Unit = {
+        emulateLegacyVersion = false
+        hostPrefs.edit().putBoolean("emulate_legacy_version", false).apply()
+        switchRuntimeVersion(
+            BackendProvisioningManager.LEGACY_2321_BACKEND_URL,
+            BackendProvisioningManager.LEGACY_2321_VERSION
         )
     }
 
@@ -195,6 +337,16 @@ fun AppNavigationScaffold(
     if (hostState.activeMode == FrontendUiMode.IMPORTED_JETSKI_WEB ||
         hostState.activeMode == FrontendUiMode.REMOTE_HOST
     ) {
+        var codeSyntaxTheme by androidx.compose.runtime.remember { mutableStateOf(hostPrefs.getString("code_syntax_theme", "Default") ?: "Default") }
+        var layoutEmulation by androidx.compose.runtime.remember { mutableStateOf(hostPrefs.getString("layout_emulation", "Auto") ?: "Auto") }
+        val act = context as? android.app.Activity
+        androidx.compose.runtime.LaunchedEffect(layoutEmulation) {
+            act?.requestedOrientation = when (layoutEmulation) {
+                "Foldable", "Tablet" -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                "Phone" -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                else -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
         Box(modifier = Modifier.fillMaxSize()) {
             JetskiWebViewHost(
                 requestInterceptor = requestInterceptor,
@@ -205,6 +357,9 @@ fun AppNavigationScaffold(
                 },
                 backendLifecycleManager = backendLifecycleManager,
                 rpcHandler = rpcHandler,
+                codeSyntaxTheme = codeSyntaxTheme,
+                layoutEmulation = layoutEmulation,
+                reloadSignal = bundleReloadSignal,
                 onOpenHostControls = {
                     showHostSettingsDialog = true
                 },
@@ -213,6 +368,86 @@ fun AppNavigationScaffold(
                     modeManager.switchToMode(FrontendUiMode.NATIVE_JETBOX_FALLBACK)
                 }
             )
+
+            if (isUpdateRequired || isUpdatingBackend || updateErrorMessage != null) {
+                Surface(
+                    color = Color(0xFF191919),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, if (updateErrorMessage != null) Color(0xFFDE5555) else Color(0xFF4285F4)),
+                    tonalElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = if (updateErrorMessage != null) Color(0xFFDE5555) else Color(0xFFFFB74D),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = if (isUpdatingBackend) {
+                                    "Switching Antigravity to v$activeSwitchVersionLabel"
+                                } else {
+                                    "Migration Required: Antigravity ${BackendProvisioningManager.TARGET_UPSTREAM_VERSION}"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                        }
+                        if (isUpdatingBackend) {
+                            Text(
+                                text = updateProgressMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFCCCCCC)
+                            )
+                            LinearProgressIndicator(
+                                progress = { (updateProgressPercent / 100f).coerceIn(0f, 1f) },
+                                color = Color(0xFF4285F4),
+                                trackColor = Color(0xFF272727),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            val currentLabel = effectiveInstalledVersion ?: "older version"
+                            Text(
+                                text = updateErrorMessage
+                                    ?: "You are currently on $currentLabel. Please migrate to ${BackendProvisioningManager.TARGET_UPSTREAM_VERSION} to continue.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (updateErrorMessage != null) Color(0xFFDE5555) else Color(0xFFCCCCCC)
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = performUpdateToLatest,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF4285F4),
+                                        contentColor = Color.White
+                                    ),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Migrate to ${BackendProvisioningManager.TARGET_UPSTREAM_VERSION}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             if (showHostSettingsDialog) {
                 Dialog(
@@ -225,6 +460,83 @@ fun AppNavigationScaffold(
                     ) {
                         SettingsScreen(
                             onClose = { showHostSettingsDialog = false },
+                            codeSyntaxTheme = codeSyntaxTheme,
+                            onCodeSyntaxThemeChange = { theme ->
+                                codeSyntaxTheme = theme
+                                hostPrefs.edit().putString("code_syntax_theme", theme).apply()
+                            },
+                            biometricLockEnabled = biometricLockEnabled,
+                            onBiometricLockChange = { enabled ->
+                                biometricLockEnabled = enabled
+                                isAppUnlocked = true
+                                hostPrefs.edit().putBoolean("biometric_lock_enabled", enabled).apply()
+                            },
+                            layoutEmulation = layoutEmulation,
+                            onLayoutEmulationChange = { mode ->
+                                layoutEmulation = mode
+                                hostPrefs.edit().putString("layout_emulation", mode).apply()
+                            },
+                            onTestNotification = {
+                                val nm = androidx.core.content.ContextCompat.getSystemService(context, android.app.NotificationManager::class.java)
+                                val hasPerm = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU ||
+                                    androidx.core.content.ContextCompat.checkSelfPermission(
+                                        context,
+                                        android.Manifest.permission.POST_NOTIFICATIONS
+                                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                                if (!hasPerm) {
+                                    android.widget.Toast.makeText(context, "Grant notification permission in Android Settings", android.widget.Toast.LENGTH_SHORT).show()
+                                    runCatching {
+                                        context.startActivity(
+                                            android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                                putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
+                                } else if (nm != null) {
+                                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                                        nm.createNotificationChannel(
+                                            android.app.NotificationChannel(
+                                                "antigravity_alerts_v2",
+                                                "Antigravity Alerts",
+                                                android.app.NotificationManager.IMPORTANCE_HIGH
+                                            )
+                                        )
+                                    }
+                                    val launchIntent = android.content.Intent(context, dev.agentic.workspace.MainActivity::class.java).apply {
+                                        flags = android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                    }
+                                    val pi = android.app.PendingIntent.getActivity(
+                                        context,
+                                        99,
+                                        launchIntent,
+                                        android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                                    )
+                                    val notif = androidx.core.app.NotificationCompat.Builder(context, "antigravity_alerts_v2")
+                                        .setSmallIcon(android.R.drawable.ic_dialog_info)
+                                        .setContentTitle("Antigravity")
+                                        .setContentText("Test notification: AI response ready!")
+                                        .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+                                        .setAutoCancel(true)
+                                        .setContentIntent(pi)
+                                        .build()
+                                    nm.notify(9901, notif)
+                                    android.widget.Toast.makeText(context, "Test alert sent!", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onTestShareSheet = {
+                                val sample = "Shared test snippet from Android Share Sheet"
+                                dev.agentic.workspace.MainActivity.pendingShareText = sample
+                                dev.agentic.workspace.MainActivity.shareTextFlow.tryEmit(sample)
+                                showHostSettingsDialog = false
+                            },
+                            onToggleKeepAliveService = {
+                                if (dev.agentic.workspace.service.BackendKeepAliveService.isServiceRunning) {
+                                    dev.agentic.workspace.service.BackendKeepAliveService.stop(context)
+                                } else {
+                                    dev.agentic.workspace.service.BackendKeepAliveService.start(context)
+                                }
+                            },
                             secretStorage = secretStorage,
                             activeUiModeLabel = hostState.activeMode.displayTitle,
                             hasValidBundle = hostState.hasValidBundle,
@@ -310,7 +622,27 @@ fun AppNavigationScaffold(
                             },
                             onDisableRemoteHost = {
                                 modeManager.disableRemoteHost()
-                            }
+                            },
+                            installedBackendVersion = effectiveInstalledVersion,
+                            targetUpstreamVersion = BackendProvisioningManager.TARGET_UPSTREAM_VERSION,
+                            isUpdateRequired = isUpdateRequired,
+                            isUpdatingBackend = isUpdatingBackend,
+                            updateProgressPercent = updateProgressPercent,
+                            updateProgressMessage = updateProgressMessage,
+                            updateErrorMessage = updateErrorMessage,
+                            onUpdateBackendClick = if (provisioningManager != null) performUpdateToLatest else null,
+                            emulateLegacyVersion = emulateLegacyVersion,
+                            onEmulateLegacyVersionChange = { enabled ->
+                                emulateLegacyVersion = enabled
+                                if (enabled) updateBannerDismissed = false
+                                hostPrefs.edit().putBoolean("emulate_legacy_version", enabled).apply()
+                            },
+                            onDowngradeToLegacyClick = if (provisioningManager != null) {
+                                {
+                                    showHostSettingsDialog = false
+                                    performDowngradeToLegacy()
+                                }
+                            } else null
                         )
                     }
                 }
@@ -665,6 +997,105 @@ fun SettingThingsUpLoadingScreen(
                 color = Color(0xFF70757A),
                 textAlign = TextAlign.Center
             )
+        }
+    }
+}
+
+@Composable
+private fun BiometricLockOverlay(
+    onUnlocked: () -> Unit
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var errorText by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
+
+    val triggerPrompt: () -> Unit = {
+        errorText = null
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            try {
+                val builder = android.hardware.biometrics.BiometricPrompt.Builder(context)
+                    .setTitle("Unlock Antigravity")
+                    .setSubtitle("Verify your identity to open your workspace")
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                    builder.setAllowedAuthenticators(
+                        android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                            android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    builder.setDeviceCredentialAllowed(true)
+                }
+                builder.build().authenticate(
+                    android.os.CancellationSignal(),
+                    context.mainExecutor,
+                    object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult?) {
+                            onUnlocked()
+                        }
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                            if (errorCode == android.hardware.biometrics.BiometricPrompt.BIOMETRIC_ERROR_NO_BIOMETRICS ||
+                                errorCode == android.hardware.biometrics.BiometricPrompt.BIOMETRIC_ERROR_HW_NOT_PRESENT
+                            ) {
+                                onUnlocked()
+                            } else {
+                                errorText = errString?.toString() ?: "Authentication canceled"
+                            }
+                        }
+                    }
+                )
+            } catch (e: Exception) {
+                errorText = e.message
+            }
+        } else {
+            onUnlocked()
+        }
+    }
+
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        triggerPrompt()
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF101010)),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(32.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = null,
+                tint = Color(0xFF4285F4),
+                modifier = Modifier.size(48.dp)
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = "Antigravity Locked",
+                style = MaterialTheme.typography.titleLarge,
+                color = Color.White,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = errorText ?: "Authenticate to access your workspace",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFF888888),
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(20.dp))
+            androidx.compose.material3.Button(
+                onClick = triggerPrompt,
+                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF4285F4),
+                    contentColor = Color.White
+                ),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("Unlock")
+            }
         }
     }
 }

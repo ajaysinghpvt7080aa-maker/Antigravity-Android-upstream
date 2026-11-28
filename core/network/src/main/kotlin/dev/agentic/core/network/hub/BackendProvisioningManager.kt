@@ -35,13 +35,35 @@ class BackendProvisioningManager(private val context: Context) {
     companion object {
         private const val TAG = "BackendProvisioning"
 
+        const val TARGET_UPSTREAM_VERSION = "2.36.0"
+        const val TARGET_UPSTREAM_SLUG = "2.36.0-5596661662220288"
+        const val LEGACY_2321_VERSION = "2.32.1"
+        const val LEGACY_2321_BACKEND_URL =
+            "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.32.1-6001966350991360/unsigned/language_server-linux-arm64"
         const val DOWNLOAD_INDEX_URL = "https://antigravity.google/download"
         const val OFFICIAL_BACKEND_URL =
-            "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.32.1-6001966350991360/unsigned/language_server-linux-arm64"
+            "https://storage.googleapis.com/antigravity-public/antigravity-hub/$TARGET_UPSTREAM_SLUG/unsigned/language_server-linux-arm64"
         const val EXPECTED_BACKEND_SHA256 =
             "b27bd4247ae39abcca937ed03813778fd11663bd6c13de34a3432825ec79efdc"
-        const val EXPECTED_BACKEND_SIZE = 226382224L
+        const val EXPECTED_BACKEND_SIZE = 222450352L
         const val MIN_BACKEND_SIZE_BYTES = 50L * 1024L * 1024L
+
+        fun isVersionAtLeast(current: String?, required: String = TARGET_UPSTREAM_VERSION): Boolean {
+            if (current.isNullOrBlank()) return false
+            val curParts = current.trim().removePrefix("v").substringBefore('-').split('.')
+                .mapNotNull { it.toIntOrNull() }
+            val reqParts = required.trim().removePrefix("v").substringBefore('-').split('.')
+                .mapNotNull { it.toIntOrNull() }
+            if (curParts.isEmpty() || reqParts.isEmpty()) return false
+            val maxLen = maxOf(curParts.size, reqParts.size)
+            for (i in 0 until maxLen) {
+                val c = curParts.getOrElse(i) { 0 }
+                val r = reqParts.getOrElse(i) { 0 }
+                if (c > r) return true
+                if (c < r) return false
+            }
+            return true
+        }
 
         const val BUFFER_SIZE = 64 * 1024
         const val CONNECT_TIMEOUT_MS = 15000
@@ -73,6 +95,7 @@ class BackendProvisioningManager(private val context: Context) {
 
     val rootfsDir: File get() = File(context.filesDir, "rootfs")
     val backendBinary: File get() = File(rootfsDir, "usr/bin/language_server")
+    val backendVersionFile: File get() = File(rootfsDir, "usr/bin/language_server.version")
     val tmpDir: File get() = File(context.filesDir, "tmp")
 
     /**
@@ -86,6 +109,73 @@ class BackendProvisioningManager(private val context: Context) {
         return isValidArm64LanguageServer(backendBinary)
     }
 
+    @Volatile
+    private var cachedBinaryFingerprint: String? = null
+    @Volatile
+    private var cachedBinaryValid: Boolean = false
+    @Volatile
+    private var cachedDetectedVersion: String? = null
+
+    /**
+     * Detects known upstream version from embedded Jetski bundle dimensions or size when no
+     * `.version` marker was previously written.
+     */
+    fun detectVersionFromBinary(file: File = backendBinary): String? {
+        if (!file.exists() || !file.isFile) return null
+        val fp = "${file.absolutePath}:${file.length()}:${file.lastModified()}"
+        if (fp == cachedBinaryFingerprint && cachedDetectedVersion != null) {
+            return cachedDetectedVersion
+        }
+        val (_, bundle) = JetskiBundleLoader().validateAndOpen(file, verifyMainJsContent = false)
+        val zipLen = bundle?.metadata?.zipLength ?: return null
+        val detected = when (zipLen) {
+            JetskiBundleLoader.KNOWN_236_ARM64_ZIP_LENGTH -> TARGET_UPSTREAM_VERSION
+            JetskiBundleLoader.KNOWN_235_ARM64_ZIP_LENGTH -> "2.35.2"
+            JetskiBundleLoader.KNOWN_ARM64_ZIP_LENGTH -> "2.32.1"
+            else -> if (file.length() == EXPECTED_BACKEND_SIZE) TARGET_UPSTREAM_VERSION else null
+        }
+        if (file == backendBinary) {
+            cachedBinaryFingerprint = fp
+            cachedBinaryValid = true
+            cachedDetectedVersion = detected
+        }
+        return detected
+    }
+
+    fun getInstalledBackendVersion(): String? {
+        if (!isProvisioned()) return null
+        val recorded = runCatching { backendVersionFile.readText().trim() }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() }
+        if (recorded != null) {
+            return recorded
+        }
+        val binaryDetected = detectVersionFromBinary(backendBinary)
+        if (!binaryDetected.isNullOrBlank()) {
+            saveInstalledBackendVersion(binaryDetected)
+            return binaryDetected
+        }
+        return null
+    }
+
+    fun saveInstalledBackendVersion(version: String) {
+        runCatching {
+            backendVersionFile.parentFile?.mkdirs()
+            backendVersionFile.writeText(version.trim())
+        }
+    }
+
+    fun isOnRequiredVersion(requiredVersion: String = TARGET_UPSTREAM_VERSION): Boolean {
+        if (!isProvisioned()) return false
+        return isVersionAtLeast(getInstalledBackendVersion(), requiredVersion)
+    }
+
+    private fun extractVersionFromUrl(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val match = Regex("""/antigravity-hub/(\d+\.\d+\.\d+)[^/]*/""").find(url)
+        return match?.groupValues?.getOrNull(1)
+    }
+
     /**
      * Verifies ELF64 AArch64 (`EM_AARCH64 = 183`) magic bytes and checks that [file] contains a
      * valid embedded Jetski web bundle via [JetskiBundleLoader].
@@ -93,6 +183,10 @@ class BackendProvisioningManager(private val context: Context) {
     fun isValidArm64LanguageServer(file: File): Boolean {
         if (!file.exists() || !file.isFile || !file.canRead()) return false
         if (file.length() < MIN_BACKEND_SIZE_BYTES) return false
+        val fp = "${file.absolutePath}:${file.length()}:${file.lastModified()}"
+        if (fp == cachedBinaryFingerprint && cachedBinaryValid) {
+            return true
+        }
         val isElfArm64 = runCatching {
             file.inputStream().use { inp ->
                 val hdr = ByteArray(20)
@@ -108,8 +202,13 @@ class BackendProvisioningManager(private val context: Context) {
             }
         }.getOrDefault(false)
         if (!isElfArm64) return false
-        val (validation, _) = JetskiBundleLoader().validateAndOpen(file)
-        return validation is BundleValidationResult.Valid
+        val (validation, _) = JetskiBundleLoader().validateAndOpen(file, verifyMainJsContent = false)
+        val valid = validation is BundleValidationResult.Valid
+        if (valid && file == backendBinary) {
+            cachedBinaryFingerprint = fp
+            cachedBinaryValid = true
+        }
+        return valid
     }
 
     /**
@@ -144,8 +243,8 @@ class BackendProvisioningManager(private val context: Context) {
             Log.w(TAG, "Failed to resolve latest release index, using fallback URL: ${e.message}")
         }
         ResolvedRelease(
-            version = "2.32.1",
-            releaseSlug = "2.32.1-6001966350991360",
+            version = TARGET_UPSTREAM_VERSION,
+            releaseSlug = TARGET_UPSTREAM_SLUG,
             downloadUrl = OFFICIAL_BACKEND_URL,
             fromLiveIndex = false
         )
@@ -180,9 +279,11 @@ class BackendProvisioningManager(private val context: Context) {
             ensureNodeProvisioned(onProgress)
             ensureGitProvisioned(onProgress)
 
-            // 2. Check if destination binary is already valid
-            if (!forceRedownload && downloadUrlOverride.isNullOrBlank() && isValidArm64LanguageServer(backendBinary)) {
-                Log.i(TAG, "Backend binary already verified at ${backendBinary.absolutePath}")
+            // 2. Check if destination binary is already valid (auto-start does not force-upgrade without user consent)
+            if (!forceRedownload && downloadUrlOverride.isNullOrBlank() &&
+                isValidArm64LanguageServer(backendBinary)
+            ) {
+                Log.i(TAG, "Backend binary already verified at ${backendBinary.absolutePath} (v${getInstalledBackendVersion()})")
                 backendBinary.setExecutable(true, false)
                 onProgress?.invoke(ProvisioningStatus.Progress("Ready", 100, "Backend ready."))
                 return@withContext Result.success(backendBinary)
@@ -200,6 +301,8 @@ class BackendProvisioningManager(private val context: Context) {
                     stagedCandidate.copyTo(backendBinary, overwrite = true)
                     backendBinary.setExecutable(true, false)
                     if (isValidArm64LanguageServer(backendBinary)) {
+                        val detectedVer = detectVersionFromBinary(backendBinary) ?: TARGET_UPSTREAM_VERSION
+                        saveInstalledBackendVersion(detectedVer)
                         onProgress?.invoke(ProvisioningStatus.Progress("Ready", 100, "Backend ready."))
                         return@withContext Result.success(backendBinary)
                     } else {
@@ -209,6 +312,7 @@ class BackendProvisioningManager(private val context: Context) {
             }
 
             // 4. Resolve latest official release or use custom URL
+            var resolvedVersionHint: String? = extractVersionFromUrl(downloadUrlOverride)
             val resolvedUrl = if (!downloadUrlOverride.isNullOrBlank()) {
                 downloadUrlOverride.trim()
             } else {
@@ -216,6 +320,7 @@ class BackendProvisioningManager(private val context: Context) {
                     ProvisioningStatus.Progress("Resolving", 39, "Checking latest Antigravity release from Google...")
                 )
                 val latest = resolveLatestRelease()
+                resolvedVersionHint = latest.version
                 onProgress?.invoke(
                     ProvisioningStatus.Progress(
                         "Downloading",
@@ -245,8 +350,15 @@ class BackendProvisioningManager(private val context: Context) {
             }
 
             backendBinary.setExecutable(true, false)
-            Log.i(TAG, "Backend binary successfully provisioned and verified at ${backendBinary.absolutePath}")
-            onProgress?.invoke(ProvisioningStatus.Progress("Ready", 100, "Backend ready."))
+            cachedBinaryFingerprint = null
+            cachedBinaryValid = false
+            cachedDetectedVersion = null
+            val finalVersion = resolvedVersionHint
+                ?: detectVersionFromBinary(backendBinary)
+                ?: TARGET_UPSTREAM_VERSION
+            saveInstalledBackendVersion(finalVersion)
+            Log.i(TAG, "Backend binary v$finalVersion successfully provisioned and verified at ${backendBinary.absolutePath}")
+            onProgress?.invoke(ProvisioningStatus.Progress("Ready", 100, "Backend v$finalVersion ready."))
             Result.success(backendBinary)
 
         } catch (e: Exception) {
@@ -298,6 +410,8 @@ class BackendProvisioningManager(private val context: Context) {
                 tempFile.delete()
             }
             backendBinary.setExecutable(true, false)
+            val importedVersion = detectVersionFromBinary(backendBinary) ?: "imported"
+            saveInstalledBackendVersion(importedVersion)
             onProgress?.invoke(ProvisioningStatus.Progress("Ready", 100, "Backend ready."))
             Result.success(backendBinary)
         } catch (e: Exception) {

@@ -45,7 +45,9 @@ class ConversationCacheStore(
         val cachedReadProjectsJson: String? = null,
         val cachedAllSummariesJson: String? = null,
         val cachedAllSummariesByBackend: MutableMap<String, String> = mutableMapOf(),
-        val cachedAgentStateSnapshots: MutableMap<String, String> = mutableMapOf()
+        val cachedAgentStateSnapshots: MutableMap<String, String> = mutableMapOf(),
+        val cachedCascadeModelConfigJson: String? = null,
+        val cachedOrchestratorRoleIds: List<String> = emptyList()
     )
 
     companion object {
@@ -89,7 +91,6 @@ class ConversationCacheStore(
         val readProjects = loaded.cachedReadProjectsJson?.let { raw ->
             runCatching { json.parseToJsonElement(raw).asObjOrNull()?.get("projects").asArrOrNull() }.getOrNull()
         }.orEmpty()
-        if (readProjects.isEmpty()) return loaded to false
         val remoteIds = mutableSetOf<String>()
         val sidecarIds = mutableSetOf<String>()
         for (el in readProjects) {
@@ -103,7 +104,10 @@ class ConversationCacheStore(
                 sidecarIds.add(id)
             }
         }
-        if (remoteIds.isEmpty() && sidecarIds.isEmpty()) return loaded to false
+        val cloudSummaryIds = loaded.cachedAllSummariesByBackend["2"]?.let { raw ->
+            runCatching { json.parseToJsonElement(raw).asObjOrNull()?.keys }.getOrNull()
+        }.orEmpty()
+        if (remoteIds.isEmpty() && sidecarIds.isEmpty() && cloudSummaryIds.isEmpty()) return loaded to false
         var changed = false
         val nextByBackend = loaded.cachedProjectIdsByBackend.toMutableMap()
         if (sidecarIds.isNotEmpty()) {
@@ -130,10 +134,28 @@ class ConversationCacheStore(
         if (updatedLegacy.size != loaded.cachedProjectIds.size) {
             changed = true
         }
+        var nextAllSummariesJson = loaded.cachedAllSummariesJson
+        if (nextAllSummariesJson != null) {
+            runCatching { json.parseToJsonElement(nextAllSummariesJson).asObjOrNull() }.getOrNull()?.let { prevMap ->
+                val filtered = buildJsonObject {
+                    prevMap.forEach { (cid, el) ->
+                        val projId = el.asObjOrNull()?.get("trajectoryMetadata")?.asObjOrNull()?.get("projectId").asStrOrNull()
+                        if (cid !in cloudSummaryIds && (projId == null || projId !in remoteIds)) {
+                            put(cid, el)
+                        }
+                    }
+                }
+                if (filtered.size != prevMap.size) {
+                    nextAllSummariesJson = if (filtered.isEmpty()) null else filtered.toString()
+                    changed = true
+                }
+            }
+        }
         if (!changed) return loaded to false
         return loaded.copy(
             cachedProjectIds = updatedLegacy,
-            cachedProjectIdsByBackend = nextByBackend
+            cachedProjectIdsByBackend = nextByBackend,
+            cachedAllSummariesJson = nextAllSummariesJson
         ) to true
     }
 
@@ -460,6 +482,14 @@ class ConversationCacheStore(
     fun cacheAllSummariesMap(summariesMap: JsonObject, backendId: Int = 0) {
         if (summariesMap.isEmpty()) return
         synchronized(lock) {
+            val remoteIds = if (backendId == 0) getRemoteProjectIdsLocked() else emptySet()
+            val cloudIds = if (backendId == 0) {
+                state.cachedAllSummariesByBackend["2"]?.let { raw ->
+                    runCatching { json.parseToJsonElement(raw).asObjOrNull()?.keys }.getOrNull()
+                }.orEmpty()
+            } else {
+                emptySet()
+            }
             val rawPrev = if (backendId == 0) {
                 state.cachedAllSummariesJson
             } else {
@@ -469,8 +499,18 @@ class ConversationCacheStore(
                 runCatching { json.parseToJsonElement(raw).asObjOrNull() }.getOrNull()
             }
             val merged = buildJsonObject {
-                prevMap?.forEach { (k, v) -> if (k !in state.deletedIds && !summariesMap.containsKey(k)) put(k, v) }
-                summariesMap.forEach { (k, v) -> if (k !in state.deletedIds) put(k, v) }
+                if (backendId == 0) {
+                    // Live non-empty snapshot is authoritative; exclude cloud/remote entries so they don't duplicate
+                    summariesMap.forEach { (k, v) ->
+                        val projId = v.asObjOrNull()?.get("trajectoryMetadata")?.asObjOrNull()?.get("projectId").asStrOrNull()
+                        if (k !in state.deletedIds && k !in cloudIds && (projId == null || projId !in remoteIds)) {
+                            put(k, v)
+                        }
+                    }
+                } else {
+                    // For cloud backend (2), live non-empty snapshot is authoritative so deleted/moved chats don't linger
+                    summariesMap.forEach { (k, v) -> if (k !in state.deletedIds) put(k, v) }
+                }
             }
             val encoded = merged.toString()
             if (backendId == 0) {
@@ -488,6 +528,50 @@ class ConversationCacheStore(
                 }
             }
         }
+    }
+
+    fun getRemoteProjectIds(): Set<String> = synchronized(lock) {
+        getRemoteProjectIdsLocked()
+    }
+
+    fun cacheUserStatusModelData(cascadeModelConfig: JsonObject, roleIds: List<String>) {
+        synchronized(lock) {
+            val encoded = cascadeModelConfig.toString()
+            val cleanedRoles = roleIds.filter { it.isNotBlank() }.distinct()
+            if (state.cachedCascadeModelConfigJson != encoded ||
+                (cleanedRoles.isNotEmpty() && state.cachedOrchestratorRoleIds != cleanedRoles)
+            ) {
+                state = state.copy(
+                    cachedCascadeModelConfigJson = encoded,
+                    cachedOrchestratorRoleIds = if (cleanedRoles.isNotEmpty()) cleanedRoles else state.cachedOrchestratorRoleIds
+                )
+                persistToDisk()
+            }
+        }
+    }
+
+    fun getCachedCascadeModelConfig(): JsonObject? = synchronized(lock) {
+        state.cachedCascadeModelConfigJson?.let { raw ->
+            runCatching { json.parseToJsonElement(raw).asObjOrNull() }.getOrNull()
+        }
+    }
+
+    fun getCachedOrchestratorRoleIds(): List<String> = synchronized(lock) {
+        state.cachedOrchestratorRoleIds
+    }
+
+    private fun getRemoteProjectIdsLocked(): Set<String> {
+        val readProjects = state.cachedReadProjectsJson?.let { raw ->
+            runCatching { json.parseToJsonElement(raw).asObjOrNull()?.get("projects").asArrOrNull() }.getOrNull()
+        }.orEmpty()
+        if (readProjects.isEmpty()) return emptySet()
+        val ids = mutableSetOf<String>()
+        for (el in readProjects) {
+            val obj = el.asObjOrNull() ?: continue
+            val id = obj["id"].asStrOrNull() ?: continue
+            if (isRemoteProjectObject(obj)) ids.add(id)
+        }
+        return ids
     }
 
     fun getCachedAllSummariesMap(backendId: Int = 0): JsonObject? = synchronized(lock) {
@@ -561,6 +645,17 @@ class ConversationCacheStore(
                 stepsJson = existing?.stepsJson
             )
             persistToDisk()
+        }
+    }
+
+    fun removeZeroProjectEntries(cascadeIds: Collection<String>) {
+        if (cascadeIds.isEmpty()) return
+        synchronized(lock) {
+            var changed = false
+            for (id in cascadeIds) {
+                if (state.entries.remove(id) != null) changed = true
+            }
+            if (changed) persistToDisk()
         }
     }
 

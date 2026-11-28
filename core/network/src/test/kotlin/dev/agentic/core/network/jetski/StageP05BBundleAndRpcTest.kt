@@ -418,4 +418,70 @@ class StageP05BBundleAndRpcTest {
             stepsArr[1].jsonObject["plannerResponse"]!!.jsonObject["response"]!!.jsonPrimitive.content
         )
     }
+
+    @Test
+    fun `version comparison detects outdated builds before 2_36_0`() {
+        assertTrue(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.36.0"))
+        assertTrue(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.36.0-5596661662220288"))
+        assertTrue(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.37.0"))
+        assertFalse(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.35.2"))
+        assertFalse(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.32.1"))
+        assertFalse(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("unknown"))
+        assertFalse(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast(null))
+    }
+
+    @Test
+    fun `JetskiBundleLoader patches 2_35_2 splitView browserAuxPane cloudHierarchy and menu chevron`() {
+        val sampleMainJs = """
+            /* LanguageServerService */
+            function rYc(a){var b=globalThis.__JETSKI_LS_CLIENT_DECORATOR__;return b?b(a):a}
+            var g={splitView:{feature:{enabled:!0},applyAll:[{runtimeGating:{host:[Zi.Web.Mobile],viewportWidthCohort:["narrow"]},feature:{enabled:!1}}]},
+            browserAuxPane:{feature:!1,applyAll:[{runtimeGating:{host:[Zi.Web.Desktop,Zi.Web.Mobile],userCohort:["google"]},feature:JOb},...(a.buildBindings?.liveBrowser?[{runtimeGating:{host:[Zi.Web.Desktop],userCohort:["google"],customFlag:a.buildBindings.liveBrowser.mendelCustomFlag},feature:{engine:"extension",newTabLabel:"New Browser"}}]:[]),{runtimeGating:{host:[Zi.Electron],customFlag:"enable-hub-builtin-browser"},feature:x?LOb:!1}]},
+            cloud:{hideDiffViewsInConversation:!0,ephemeralToolCalls:!0,ephemeralProgressTextMode:"disclosure",hideSubagents:!0}};
+            function hW({children:a,onHighlightExit:g,searchQuery:h}){var l=xQ(),[m,n]=E.useState(!1);return l}
+            E.createElement(Xfb,{disabled:d,onPointerDown:q=>{k.current=q.pointerType==="touch"},onPointerCancel:()=>{k.current=!1},onKeyDown:()=>{k.current=!1},onClick:q=>{q.stopPropagation();q=k.current;k.current=!1;q||c?.()},
+            foo:1});
+            E.createElement(Ljd,{open:h,isModelListLoading:t,finalFocus:D?E:void 0,footerExtra:h,orchestratorPick:A});
+            models:{feature:{hideThinkingEffort:!0}};
+            E.createElement("span",{className:kj("flex shrink-0 pl-1 opacity-50",f&&kj("can-hover:hidden can-hover:group-hover:flex can-hover:group-data-[highlighted]:flex",!m&&"can-hover:group-focus:flex"))},E.createElement(rx,{name:"chevron_right",size:14}));
+            var yae={feature:{visible:!1},applyAll:[{runtimeGating:{customFlag:"enable-orchestrator-model-selection"},feature:{visible:!0}}],important:[W$]};
+        """.trimIndent()
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            fun put(n: String, c: String) {
+                zos.putNextEntry(ZipEntry(n))
+                zos.write(c.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            put("index.html", "<!doctype html><html><head></head><body><div id=\"root\"></div><script src=\"/main.js\"></script></body></html>")
+            put("main.js", sampleMainJs)
+            put("jetbox.css", ":root{}")
+            put("compiled_tailwind.css", ".x{}")
+            put("diff_worker.js", "self.onmessage = function(e) {};")
+            put("workers/shiki_worker.js", "self.postMessage({type:'ready'});")
+        }
+        val tempFile = Files.createTempFile("jetski-2352-", ".zip").toFile()
+        try {
+            tempFile.writeBytes(baos.toByteArray())
+            val (res, bundle) = JetskiBundleLoader().validateAndOpen(tempFile)
+            assertTrue("Expected valid bundle, got $res", res is BundleValidationResult.Valid)
+            val served = bundle!!.serveAsset("/main.js", JetskiAppConfig(csrfToken = "csrf"))!!
+            val patched = served.bytes.toString(Charsets.UTF_8)
+            assertTrue("2.35.2 splitView merged orchestrator should stay enabled", patched.contains("splitView:{feature:{enabled:!0}"))
+            assertTrue("browserAuxPane should use JOb for Electron", patched.contains("host:[Zi.Electron]},feature:JOb}"))
+            assertTrue("cloudHierarchy should be expanded", patched.contains("ephemeralToolCalls:!1"))
+            assertTrue("menuMobile should be forced on", patched.contains("var l=!0,[m,n]"))
+            assertTrue("submenu trigger should preserve touch guard", patched.contains("q=k.current;k.current=!1;q||c?.()"))
+            assertTrue("model selector finalFocus should be disabled", patched.contains("isModelListLoading:t,finalFocus:!1,footerExtra:h"))
+            assertTrue("2.36.0 mobile hideThinkingEffort should be disabled", patched.contains("models:{feature:{hideThinkingEffort:!1}}"))
+            val servedHtml = bundle.serveAsset("/index.html", JetskiAppConfig(csrfToken = "csrf"))!!
+                .bytes.toString(Charsets.UTF_8)
+            assertTrue("Auto layout should switch to Tablet in landscape", servedHtml.contains("return w > h;"))
+            assertTrue("Tablet mode should honor landscape orientation", servedHtml.contains("if (m === 'Tablet') return h <= 0 || w >= h;"))
+            assertTrue("chevron should include data-agy-submenu-arrow", patched.contains("""{"data-agy-submenu-arrow":"1""""))
+            assertTrue("orchestratorModel gate should be visible", patched.contains("""yae={feature:{visible:!0},applyAll:[{runtimeGating:{customFlag:"enable-orchestrator-model-selection"}"""))
+        } finally {
+            tempFile.delete()
+        }
+    }
 }
