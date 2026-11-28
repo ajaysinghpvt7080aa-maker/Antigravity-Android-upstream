@@ -1,6 +1,6 @@
 # Google Antigravity for Android (Unofficial Port)
 
-[![Platform: Android](https://img.shields.io/badge/Platform-Android%208.0%2B%20(arm64)-3DDC84.svg?style=flat&logo=android)](https://www.android.com/)
+[![Platform: Android](https://img.shields.io/badge/Platform-Android%208.0%2B%20(ARM64%20%2F%20ARMv8.0)-3DDC84.svg?style=flat&logo=android)](https://www.android.com/)
 [![Built with: Kotlin & Jetpack Compose](https://img.shields.io/badge/Built%20with-Kotlin%20%7C%20Jetpack%20Compose-7F52FF.svg?style=flat&logo=kotlin)](https://developer.android.com/jetpack/compose)
 [![Latest Release](https://img.shields.io/github/v/release/monsterbag293-cloud/Antigravity-Android?include_prereleases&label=latest%20release&color=blue)](https://github.com/monsterbag293-cloud/Antigravity-Android/releases/latest)
 [![GitHub Stars](https://img.shields.io/github/stars/monsterbag293-cloud/Antigravity-Android?style=flat&logo=github)](https://github.com/monsterbag293-cloud/Antigravity-Android/stargazers)
@@ -48,8 +48,11 @@ An unofficial native Android port and mobile compatibility runtime for **Google 
 
 ## Features
 
+- **Antigravity `2.36.0` Support**: Full support for `2.36.0` models, thinking effort levels (Low / Medium / High), and merged Orchestrator selection.
 - **Native PRoot & Language Server Runtime**: Runs local language servers, gRPC-Web proxy streams, Python 3.12, Node.js v22, and Git natively inside an unprivileged Debian 12 ARM64 PRoot environment.
 - **ARMv8.0 Compatibility Mode (QEMU)**: Bundled `libqemu-aarch64.so` with automatic `SIGILL` fallback (and a manual toggle in Host Settings) so older ARMv8.0 devices without LSE atomics can run the standalone backend.
+- **Adaptive Tablet & Landscape Mode**: Automatically switches to Tablet layout in landscape and back to Phone layout in portrait, with manual Tablet / Foldable / Phone emulation in Host Settings.
+- **Android System Integrations**: Share Sheet (`ACTION_SEND`) receiver, Quick Settings tile, rich ongoing notification controls, optional Biometric app lock, and Host Logs & Diagnostics viewer.
 - **Mobile-Optimized Popup Menus & Bottom Sheets**: Touch-friendly stacked bottom sheets for menus like Model -> View Usage, 3-dot menus, and Projects.
 - **Android Launcher App Shortcuts**: Long-press the app icon for **New Chat**, **Workspace**, or **Settings** shortcuts that work on both cold and warm starts.
 - **Secret Host Settings & Cloud Downloads**: Hold the sidebar **Settings** button for 10 seconds to toggle the Google-themed **Host Settings** menu ON or OFF; supports downloading cloud workspace files directly to your device.
