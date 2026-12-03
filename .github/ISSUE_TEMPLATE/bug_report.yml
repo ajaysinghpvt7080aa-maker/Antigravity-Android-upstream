@@ -1,7 +1,7 @@
 name: "Bug Report"
 description: "File a bug or unexpected behavior in the Antigravity Android app"
 title: "[Bug]: "
-labels: ["bug", "triage"]
+labels: ["bug", "needs review"]
 body:
   - type: markdown
     attributes:
