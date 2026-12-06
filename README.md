@@ -7,6 +7,8 @@
 
 An unofficial native Android port and mobile compatibility runtime for **Google Antigravity**, allowing developers to run Antigravity's autonomous agent environment and workspace directly on Android phones and tablets without requiring a desktop tether.
 
+> **Current Mobile App Release:** `v1.3.0` · **Supported Antigravity Version:** `2.38.0`
+
 ---
 
 ## 📥 Quick Download
@@ -48,7 +50,12 @@ An unofficial native Android port and mobile compatibility runtime for **Google 
 
 ## Features
 
-- **Antigravity `2.36.0` Support**: Full support for `2.36.0` models, thinking effort levels (Low / Medium / High), and merged Orchestrator selection.
+- **Antigravity `2.38.0` Support**: Current mobile runtime targets Antigravity **`2.38.0`** (`2.36.0`+ backward-compatible patching), with thinking effort levels (Low / Medium / High), merged Orchestrator selection, auto-hiding seasonal snow pill, and version-gated runtime migration.
+- **OS-Style Onboarding, Git Login & Permissions Flow**: Full-screen onboarding download experience with cycling tips, live Git & tool progress, Google Sans / Google Sans Flex typography, a 100% original Jetpack Compose `Canvas` fluid aurora glow, and seamless Git login & Android permissions prompts.
+- **Sidebar Reveal Gap & Dynamic Backdrop Blur**: Overlay drawer leaves a `60px` right-edge reveal gap with a dynamic scrim backdrop blur (`0px`–`6px`) as you open or swipe the drawer.
+- **Native Edge-to-Edge & Voice Input**: Edge-to-edge Android layout with gesture-bar inset awareness and native Android `SpeechRecognizer` voice dictation directly into the chat composer.
+- **Plugin Context Provider Support (Drive, GitHub, Swarm)**: Unified PRoot `.gemini` paths plus `curl` and `git` runtime tooling so plugin CLIs (`gdrive`, `github`, etc.) download, authenticate, and run cleanly.
+- **Bundle Patch Resilience & Diagnostics**: Tracks mobile `main.js` hook health (`JetskiPatchReport`) and surfaces missed-anchor warnings in **Host Settings -> Diagnostics & Logs**.
 - **Native PRoot & Language Server Runtime**: Runs local language servers, gRPC-Web proxy streams, Python 3.12, Node.js v22, and Git natively inside an unprivileged Debian 12 ARM64 PRoot environment.
 - **ARMv8.0 Compatibility Mode (QEMU)**: Bundled `libqemu-aarch64.so` with automatic `SIGILL` fallback (and a manual toggle in Host Settings) so older ARMv8.0 devices without LSE atomics can run the standalone backend.
 - **Adaptive Tablet & Landscape Mode**: Automatically switches to Tablet layout in landscape and back to Phone layout in portrait, with manual Tablet / Foldable / Phone emulation in Host Settings.
@@ -61,7 +68,8 @@ An unofficial native Android port and mobile compatibility runtime for **Google 
 - **Mobile Touch Drawer & Haptics**: Fluid, GPU-accelerated left panel with live finger tracking, horizontal swipe gestures, and native haptic feedback.
 - **Strict Single-Conversation Layout**: Removes desktop split-view anomalies on narrow viewports; sequential conversation clicks load cleanly within the viewport.
 - **Customization & Plugin OAuth Support**: Single-tap Marketplace installs and external authentication flows (e.g. Google Drive, GitHub) via Chrome Custom Tabs.
-- **Hold-to-Drag Sidebar Reordering**: Smooth vertical scrolling on conversation/project lists with a `380ms` long-press threshold to drag and reorder items.
+- **Bottom-Anchored Conversation Loading**: Opening a conversation lands cleanly at the bottom without scroll loops, and loading older messages preserves your current scroll position.
+- **Native Sidebar Scrolling**: Smooth native vertical finger scrolling across Unread, Idle, and Project sections in the left sidebar.
 - **Adaptive Vector Launcher Icon & Native Typography**: Official Antigravity gradient glyph inside Android's adaptive icon safe zone, paired with Google Sans and Material 3 design tokens.
 
 ---

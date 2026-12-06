@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.getValue
 import androidx.lifecycle.lifecycleScope
 import dev.agentic.core.data.InMemoryConversationRepository
 import dev.agentic.core.data.InMemoryProjectRepository
@@ -44,6 +45,28 @@ class MainActivity : ComponentActivity() {
             replay = 1,
             extraBufferCapacity = 4
         )
+        @Volatile
+        private var activeActivityRef: java.lang.ref.WeakReference<MainActivity>? = null
+
+        private class ProcessRuntime(
+            val projectRepository: InMemoryProjectRepository,
+            val conversationRepository: InMemoryConversationRepository,
+            val secretStorage: KeystoreSecretStorage,
+            val modelProvider: GeminiModelProvider,
+            val csrfToken: String,
+            val hubConnectionManager: RemoteHubConnectionManager,
+            val lifecycleManager: LocalBackendLifecycleManager,
+            val rpcHandler: LanguageServerGrpcWebHandler,
+            val syncManager: dev.agentic.core.network.hub.HubDataSyncManager,
+            val provisioningManager: dev.agentic.core.network.hub.BackendProvisioningManager,
+            val modeManager: JetskiFrontendModeManager,
+            val requestInterceptor: JetskiWebViewRequestInterceptor,
+            val isBundleReadyState: androidx.compose.runtime.MutableState<Boolean>
+        )
+
+        @Volatile
+        private var sharedRuntime: ProcessRuntime? = null
+        private val runtimeLock = Any()
     }
 
     private val TAG = "MainActivity"
@@ -54,64 +77,187 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeActivityRef = java.lang.ref.WeakReference(this)
         dev.agentic.core.designsystem.HapticEngine.init(applicationContext)
         enableEdgeToEdge()
-        // Ensure system navigation bar is pure black matching Antigravity theme
-        window.navigationBarColor = android.graphics.Color.BLACK
+        // Keep system navigation bar transparent so Antigravity renders seamlessly behind the gesture pill
+        window.navigationBarColor = android.graphics.Color.TRANSPARENT
+        window.statusBarColor = android.graphics.Color.TRANSPARENT
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
         }
 
-        val projectRepository = InMemoryProjectRepository()
-        val conversationRepository = InMemoryConversationRepository()
-        val secretStorage = KeystoreSecretStorage(applicationContext)
+        val runtime = synchronized(runtimeLock) {
+            sharedRuntime ?: run {
+                val projectRepository = InMemoryProjectRepository()
+                val conversationRepository = InMemoryConversationRepository()
+                val secretStorage = KeystoreSecretStorage(applicationContext)
 
-        val modelProvider = GeminiModelProvider(
-            apiKeyProvider = { secretStorage.getApiKey("gemini") },
-            allowDemoFallbackWhenKeyMissing = false
-        )
+                val modelProvider = GeminiModelProvider(
+                    apiKeyProvider = { secretStorage.getApiKey("gemini") },
+                    allowDemoFallbackWhenKeyMissing = false
+                )
 
-        val csrfToken = "ag-android-${UUID.randomUUID()}"
-        val workspaceRoot = File(filesDir, "workspace")
+                val csrfToken = "ag-android-${UUID.randomUUID()}"
+                val workspaceRoot = File(filesDir, "workspace")
 
-        val conversationCache = dev.agentic.core.network.hub.ConversationCacheStore(
-            File(filesDir, "zero_project_cache.json")
-        )
-        val hubConnectionManager = RemoteHubConnectionManager()
-        val hubProxyHandler = RemoteHubProxyHandler(
-            connectionManager = hubConnectionManager,
-            conversationCache = conversationCache
-        )
+                val conversationCache = dev.agentic.core.network.hub.ConversationCacheStore(
+                    File(filesDir, "zero_project_cache.json")
+                )
+                val hubConnectionManager = RemoteHubConnectionManager()
+                val hubProxyHandler = RemoteHubProxyHandler(
+                    connectionManager = hubConnectionManager,
+                    conversationCache = conversationCache
+                )
 
-        val lifecycleManager = LocalBackendLifecycleManager(
-            context = applicationContext,
-            hubConnectionManager = hubConnectionManager
-        )
+                val lifecycleManager = LocalBackendLifecycleManager(
+                    context = applicationContext,
+                    hubConnectionManager = hubConnectionManager
+                )
+
+                val useDebugFallback = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                    intent?.getBooleanExtra("debug_fallback", false) == true
+                val initialMode = if (useDebugFallback) BackendMode.LOCAL_GEMINI_FALLBACK else BackendMode.STANDALONE_IN_APP_BACKEND
+
+                val rpcHandler = LanguageServerGrpcWebHandler(
+                    modelProvider = modelProvider,
+                    isAuthenticatedProvider = { secretStorage.hasApiKey("gemini") || useDebugFallback },
+                    csrfToken = csrfToken,
+                    workspaceRootDir = workspaceRoot,
+                    hubProxyHandler = hubProxyHandler,
+                    initialBackendMode = initialMode,
+                    conversationCache = conversationCache
+                )
+
+                val syncManager = dev.agentic.core.network.hub.HubDataSyncManager(
+                    hubConnectionManager = hubConnectionManager,
+                    projectRepository = projectRepository,
+                    conversationRepository = conversationRepository,
+                    rpcHandler = rpcHandler
+                )
+
+                val provisioningManager = dev.agentic.core.network.hub.BackendProvisioningManager(applicationContext)
+
+                val bundledFile = File(filesDir, "jetski-bundle.zip")
+                val candidateFiles = buildList {
+                    getExternalFilesDir(null)?.let { extDir ->
+                        add(File(extDir, "jetski-bundle.zip"))
+                        add(File(extDir, "jetski-web.zip"))
+                        add(File(extDir, "language_server.exe"))
+                    }
+                    add(File("/sdcard/Download/jetski-web.zip"))
+                    add(File("/sdcard/Download/language_server.exe"))
+                }
+
+                val modeManager = JetskiFrontendModeManager(
+                    bundleStorageFile = bundledFile,
+                    candidateDiscoveryFiles = candidateFiles
+                )
+                val isBundleReadyState = androidx.compose.runtime.mutableStateOf(false)
+
+                val requestInterceptor = JetskiWebViewRequestInterceptor(
+                    bundleProvider = { modeManager.currentBundle() },
+                    rpcHandler = rpcHandler,
+                    appConfig = JetskiAppConfig(csrfToken = csrfToken)
+                )
+
+                ProcessRuntime(
+                    projectRepository = projectRepository,
+                    conversationRepository = conversationRepository,
+                    secretStorage = secretStorage,
+                    modelProvider = modelProvider,
+                    csrfToken = csrfToken,
+                    hubConnectionManager = hubConnectionManager,
+                    lifecycleManager = lifecycleManager,
+                    rpcHandler = rpcHandler,
+                    syncManager = syncManager,
+                    provisioningManager = provisioningManager,
+                    modeManager = modeManager,
+                    requestInterceptor = requestInterceptor,
+                    isBundleReadyState = isBundleReadyState
+                ).also { created ->
+                    sharedRuntime = created
+                    kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                        val assetLen = runCatching { assets.openFd("jetski-bundle.zip").length }.getOrDefault(-1L)
+                        if (assetLen > 0L && (!bundledFile.exists() || bundledFile.length() == 0L || bundledFile.length() != assetLen)) {
+                            try {
+                                assets.open("jetski-bundle.zip").use { input ->
+                                    bundledFile.outputStream().use { output ->
+                                        input.copyTo(output)
+                                    }
+                                }
+                                Log.i(TAG, "Extracted bundled Jetski assets from APK to ${bundledFile.path} (${bundledFile.length()} bytes)")
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Bundled jetski-bundle.zip not present in assets or extraction failed: ${e.message}")
+                            }
+                        }
+                        modeManager.initializeFromStorage()
+                        val bundleSourceFile = File(filesDir, "jetski-bundle.source")
+                        if (provisioningManager.isProvisioned()) {
+                            val expectedSourceTag = "${provisioningManager.backendBinary.length()}:${provisioningManager.backendBinary.lastModified()}"
+                            val currentSourceTag = runCatching { bundleSourceFile.readText().trim() }.getOrNull()
+                            if (modeManager.currentBundle() == null || currentSourceTag != expectedSourceTag) {
+                                runCatching {
+                                    provisioningManager.backendBinary.inputStream().use { stream ->
+                                        modeManager.importBundleFromStream(stream, provisioningManager.backendBinary.name)
+                                    }
+                                    bundleSourceFile.writeText(expectedSourceTag)
+                                    Log.i(TAG, "Synchronized jetski-bundle.zip from provisioned backend ($expectedSourceTag)")
+                                }
+                            }
+                        }
+                        if (modeManager.currentBundle() != null) {
+                            modeManager.switchToMode(dev.agentic.core.network.jetski.FrontendUiMode.IMPORTED_JETSKI_WEB)
+                        }
+                        isBundleReadyState.value = true
+                    }
+
+                    // Automatically start standalone on-device engine only when already provisioned
+                    kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                        if (provisioningManager.isProvisioned()) {
+                            runCatching {
+                                dev.agentic.core.network.hub.GitWorkspaceManager.materializeGitCredentials(
+                                    rootfsDir = provisioningManager.rootfsDir,
+                                    pat = secretStorage.getGitPat(),
+                                    sshPrivateKey = secretStorage.getSshPrivateKey(),
+                                    gitUserName = secretStorage.getGitUserName(),
+                                    gitUserEmail = secretStorage.getGitUserEmail()
+                                )
+                            }
+                        }
+                        if (rpcHandler.backendMode == BackendMode.STANDALONE_IN_APP_BACKEND && provisioningManager.isProvisioned()) {
+                            Log.i(TAG, "Mode B active: auto-starting standalone on-device backend...")
+                            val result = lifecycleManager.startBackend()
+                            if (result.isSuccess) {
+                                Log.i(TAG, "Backend started successfully; triggering immediate first-boot data sync")
+                                triggerInitialSessionSync(syncManager)
+                            } else if (result.isFailure) {
+                                val err = result.exceptionOrNull()
+                                Log.w(TAG, "Backend start failed (${err?.message}); keeping standalone backend mode")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val projectRepository = runtime.projectRepository
+        val conversationRepository = runtime.conversationRepository
+        val secretStorage = runtime.secretStorage
+        val modelProvider = runtime.modelProvider
+        val csrfToken = runtime.csrfToken
+        val hubConnectionManager = runtime.hubConnectionManager
+        val lifecycleManager = runtime.lifecycleManager
+        val rpcHandler = runtime.rpcHandler
+        val syncManager = runtime.syncManager
+        val provisioningManager = runtime.provisioningManager
+        val modeManager = runtime.modeManager
+        val isBundleReadyState = runtime.isBundleReadyState
+        val requestInterceptor = runtime.requestInterceptor
         backendLifecycleManager = lifecycleManager
-
-        val useDebugFallback = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-            intent?.getBooleanExtra("debug_fallback", false) == true
-        val initialMode = if (useDebugFallback) BackendMode.LOCAL_GEMINI_FALLBACK else BackendMode.STANDALONE_IN_APP_BACKEND
-
-        val rpcHandler = LanguageServerGrpcWebHandler(
-            modelProvider = modelProvider,
-            isAuthenticatedProvider = { secretStorage.hasApiKey("gemini") || useDebugFallback },
-            csrfToken = csrfToken,
-            workspaceRootDir = workspaceRoot,
-            hubProxyHandler = hubProxyHandler,
-            initialBackendMode = initialMode,
-            conversationCache = conversationCache
-        )
-
-        val syncManager = dev.agentic.core.network.hub.HubDataSyncManager(
-            hubConnectionManager = hubConnectionManager,
-            projectRepository = projectRepository,
-            conversationRepository = conversationRepository,
-            rpcHandler = rpcHandler
-        )
         dataSyncManager = syncManager
 
-        // Monitor battery level for power-aware background sync deferral (Phase 4.2)
+        // Monitor battery & thermal status for power-aware background sync deferral (Phase 4.2 / v1.3.0)
         try {
             val batteryFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
             val batteryStatus: Intent? = registerReceiver(null, batteryFilter)
@@ -120,9 +266,18 @@ class MainActivity : ComponentActivity() {
             val status: Int = batteryStatus?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
             val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
             val batteryPct = if (level >= 0 && scale > 0) (level * 100 / scale) else 100
-            syncManager.updateBatteryState(batteryPct, isCharging)
+            val pm = getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+            val thermalStatus = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q && pm != null) {
+                pm.currentThermalStatus
+            } else 0
+            syncManager.updatePowerAndThermalState(batteryPct, isCharging, thermalStatus)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q && pm != null) {
+                pm.addThermalStatusListener { nextThermal ->
+                    syncManager.updatePowerAndThermalState(batteryPct, isCharging, nextThermal)
+                }
+            }
         } catch (e: Exception) {
-            Log.w(TAG, "Battery status check skipped: ${e.message}")
+            Log.w(TAG, "Battery/thermal status check skipped: ${e.message}")
         }
 
         // Trigger data sync once per newly connected/authenticated Hub session
@@ -141,58 +296,6 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Automatically start the standalone on-device backend on launch in Mode B
-        val provisioningManager = dev.agentic.core.network.hub.BackendProvisioningManager(applicationContext)
-
-        val bundledFile = File(filesDir, "jetski-bundle.zip")
-        val assetLen = runCatching { assets.openFd("jetski-bundle.zip").length }.getOrDefault(-1L)
-        if (assetLen > 0L && (!bundledFile.exists() || bundledFile.length() == 0L || bundledFile.length() != assetLen)) {
-            try {
-                assets.open("jetski-bundle.zip").use { input ->
-                    bundledFile.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                Log.i(TAG, "Extracted bundled Jetski assets from APK to ${bundledFile.path} (${bundledFile.length()} bytes)")
-            } catch (e: Exception) {
-                Log.w(TAG, "Bundled jetski-bundle.zip not present in assets or extraction failed: ${e.message}")
-            }
-        }
-
-        val candidateFiles = buildList {
-            getExternalFilesDir(null)?.let { extDir ->
-                add(File(extDir, "jetski-bundle.zip"))
-                add(File(extDir, "jetski-web.zip"))
-                add(File(extDir, "language_server.exe"))
-            }
-            add(File("/sdcard/Download/jetski-web.zip"))
-            add(File("/sdcard/Download/language_server.exe"))
-        }
-
-        val modeManager = JetskiFrontendModeManager(
-            bundleStorageFile = bundledFile,
-            candidateDiscoveryFiles = candidateFiles
-        ).also {
-            it.initializeFromStorage()
-            val bundleSourceFile = File(filesDir, "jetski-bundle.source")
-            if (provisioningManager.isProvisioned()) {
-                val expectedSourceTag = "${provisioningManager.backendBinary.length()}:${provisioningManager.backendBinary.lastModified()}"
-                val currentSourceTag = runCatching { bundleSourceFile.readText().trim() }.getOrNull()
-                if (it.currentBundle() == null || currentSourceTag != expectedSourceTag) {
-                    runCatching {
-                        provisioningManager.backendBinary.inputStream().use { stream ->
-                            it.importBundleFromStream(stream, provisioningManager.backendBinary.name)
-                        }
-                        bundleSourceFile.writeText(expectedSourceTag)
-                        Log.i(TAG, "Synchronized jetski-bundle.zip from provisioned backend ($expectedSourceTag)")
-                    }
-                }
-            }
-            if (it.currentBundle() != null) {
-                it.switchToMode(dev.agentic.core.network.jetski.FrontendUiMode.IMPORTED_JETSKI_WEB)
-            }
-        }
-
         // Keep foreground service active whenever the on-device backend is starting or running
         // so Android does not throttle or abort language_server's outbound cloud streams.
         lifecycleScope.launch {
@@ -207,21 +310,6 @@ class MainActivity : ComponentActivity() {
                         dev.agentic.workspace.service.BackendKeepAliveService.stop(applicationContext)
                     }
                     else -> Unit
-                }
-            }
-        }
-
-        // Automatically start standalone on-device engine only when already provisioned
-        lifecycleScope.launch(Dispatchers.IO) {
-            if (rpcHandler.backendMode == BackendMode.STANDALONE_IN_APP_BACKEND && provisioningManager.isProvisioned()) {
-                Log.i(TAG, "Mode B active: auto-starting standalone on-device backend...")
-                val result = lifecycleManager.startBackend()
-                if (result.isSuccess) {
-                    Log.i(TAG, "Backend started successfully; triggering immediate first-boot data sync")
-                    triggerInitialSessionSync(syncManager)
-                } else if (result.isFailure) {
-                    val err = result.exceptionOrNull()
-                    Log.w(TAG, "Backend start failed (${err?.message}); keeping standalone backend mode")
                 }
             }
         }
@@ -246,27 +334,28 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val requestInterceptor = JetskiWebViewRequestInterceptor(
-            bundleProvider = { modeManager.currentBundle() },
-            rpcHandler = rpcHandler,
-            appConfig = JetskiAppConfig(csrfToken = csrfToken)
-        )
-
         setContent {
             AgenticTheme {
-                AppNavigationScaffold(
-                    projectRepository = projectRepository,
-                    conversationRepository = conversationRepository,
-                    secretStorage = secretStorage,
-                    modeManager = modeManager,
-                    requestInterceptor = requestInterceptor,
-                    modelProvider = modelProvider,
-                    hubConnectionManager = hubConnectionManager,
-                    backendLifecycleManager = lifecycleManager,
-                    rpcHandler = rpcHandler,
-                    syncManager = syncManager,
-                    provisioningManager = provisioningManager
-                )
+                val isBundleReady by isBundleReadyState
+                if (!isBundleReady) {
+                    dev.agentic.workspace.ui.SettingThingsUpLoadingScreen(
+                        state = LocalBackendLifecycleManager.LocalBackendState.Starting("Preparing Antigravity workspace...")
+                    )
+                } else {
+                    AppNavigationScaffold(
+                        projectRepository = projectRepository,
+                        conversationRepository = conversationRepository,
+                        secretStorage = secretStorage,
+                        modeManager = modeManager,
+                        requestInterceptor = requestInterceptor,
+                        modelProvider = modelProvider,
+                        hubConnectionManager = hubConnectionManager,
+                        backendLifecycleManager = lifecycleManager,
+                        rpcHandler = rpcHandler,
+                        syncManager = syncManager,
+                        provisioningManager = provisioningManager
+                    )
+                }
             }
         }
 
@@ -345,10 +434,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        if (isFinishing) {
+        if (isFinishing && activeActivityRef?.get() === this) {
+            activeActivityRef = null
             Log.i(TAG, "MainActivity is finishing; shutting down standalone backend to avoid orphans...")
             dev.agentic.workspace.service.BackendKeepAliveService.stop(applicationContext)
             backendLifecycleManager?.stopBackend()
+            sharedRuntime = null
+        } else if (isFinishing) {
+            Log.i(TAG, "Superseded MainActivity finishing; keeping active backend alive")
         }
     }
 }

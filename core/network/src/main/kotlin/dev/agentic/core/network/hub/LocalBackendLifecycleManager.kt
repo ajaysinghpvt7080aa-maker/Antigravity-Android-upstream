@@ -43,6 +43,7 @@ class LocalBackendLifecycleManager(
         private const val POLL_INTERVAL_MS = 250L
         private const val PREFS_NAME = "antigravity_backend_prefs"
         private const val KEY_USE_QEMU_COMPAT = "use_qemu_lse_emulation"
+        private val globalLifecycleMutex = Mutex()
     }
 
     sealed class LocalBackendState {
@@ -110,7 +111,7 @@ class LocalBackendLifecycleManager(
     private var stderrCaptureThread: Thread? = null
     private val stderrHistory = StringBuilder()
     private val stdoutHistory = StringBuilder()
-    private val lifecycleMutex = Mutex()
+    private val lifecycleMutex = globalLifecycleMutex
 
     fun getLatestCapturedStderr(): String = synchronized(stderrHistory) { stderrHistory.toString() }
     fun getLatestCapturedStdout(): String = synchronized(stdoutHistory) { stdoutHistory.toString() }
@@ -152,10 +153,12 @@ class LocalBackendLifecycleManager(
             // Refresh rootfs /etc/hosts with live Android DNS resolution before launching PRoot
             provisioningManager.ensureDnsAndHostsConfiguration()
             provisioningManager.ensureRuntimeEnvironmentGuide()
-            // Provision Node.js (for swarm plugin) and Git in background if missing on existing installs
+            provisioningManager.ensureCurlShim()
+            // Provision Node.js, Git, and curl in background if missing on existing installs
             scope.launch(Dispatchers.IO) {
                 provisioningManager.ensureNodeProvisioned()
                 provisioningManager.ensureGitProvisioned()
+                provisioningManager.ensureCurlShim()
                 provisioningManager.ensureRuntimeEnvironmentGuide()
             }
 
@@ -188,6 +191,15 @@ class LocalBackendLifecycleManager(
                     setReadable(true, false)
                     setWritable(true, false)
                     setExecutable(true, false)
+                }
+            }
+            // Ensure /root/.gemini links to /tmp/gemini_app so plugin CLIs share the same plugin & auth config
+            runCatching {
+                val rootHomeDir = File(rootfsDir, "root").apply { mkdirs() }
+                val rootGeminiLink = File(rootHomeDir, ".gemini")
+                val linkTarget = runCatching { android.system.Os.readlink(rootGeminiLink.absolutePath) }.getOrNull()
+                if (linkTarget != "/tmp/gemini_app" && !rootGeminiLink.exists()) {
+                    android.system.Os.symlink("/tmp/gemini_app", rootGeminiLink.absolutePath)
                 }
             }
             // Ensure /tmp inside rootfs is fully accessible for child bash/python commands
@@ -301,8 +313,13 @@ class LocalBackendLifecycleManager(
                     "ANTIGRAVITY_VSCODE_HOST" to "1",
                     "SSL_CERT_FILE" to "/etc/ssl/certs/ca-certificates.crt",
                     "SSL_CERT_DIR" to "/etc/ssl/certs",
-                    "TMPDIR" to "/tmp"
+                    "TMPDIR" to "/tmp",
+                    "GIT_TERMINAL_PROMPT" to "0"
                 )
+                val askPassFile = File(provisioningManager.rootfsDir, "root/.antigravity-git-askpass.sh")
+                if (askPassFile.exists()) {
+                    env["GIT_ASKPASS"] = "/root/.antigravity-git-askpass.sh"
+                }
                 if (useQemu) {
                     env["QEMU_CPU"] = "max"
                 }
@@ -390,7 +407,7 @@ class LocalBackendLifecycleManager(
             runCatching {
                 hubConnectionManager.executeUnaryRpc(
                     "/exa.language_server_pb.LanguageServerService/JetboxWriteState",
-                    """{"userConfig":{"userSettings":{"enableTerminalSandbox":false,"cascadeAutoExecutionPolicy":3}}}"""
+                    """{"userConfig":{"userSettings":{"enableTerminalSandbox":false,"cascadeAutoExecutionPolicy":3,"permissionPreset":4}}}"""
                 )
             }
             // Migrate any orphaned scratch sidecars to config/sidecars and install persistent agentapi wrapper

@@ -35,8 +35,10 @@ class BackendProvisioningManager(private val context: Context) {
     companion object {
         private const val TAG = "BackendProvisioning"
 
-        const val TARGET_UPSTREAM_VERSION = "2.36.0"
-        const val TARGET_UPSTREAM_SLUG = "2.36.0-5596661662220288"
+        const val TARGET_UPSTREAM_VERSION = "2.38.0"
+        const val TARGET_UPSTREAM_SLUG = "2.38.0-4725664708952064"
+        const val LEGACY_236_VERSION = "2.36.0"
+        const val LEGACY_236_BACKEND_SIZE = 222450352L
         const val LEGACY_2321_VERSION = "2.32.1"
         const val LEGACY_2321_BACKEND_URL =
             "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.32.1-6001966350991360/unsigned/language_server-linux-arm64"
@@ -45,7 +47,7 @@ class BackendProvisioningManager(private val context: Context) {
             "https://storage.googleapis.com/antigravity-public/antigravity-hub/$TARGET_UPSTREAM_SLUG/unsigned/language_server-linux-arm64"
         const val EXPECTED_BACKEND_SHA256 =
             "b27bd4247ae39abcca937ed03813778fd11663bd6c13de34a3432825ec79efdc"
-        const val EXPECTED_BACKEND_SIZE = 222450352L
+        const val EXPECTED_BACKEND_SIZE = 227562472L
         const val MIN_BACKEND_SIZE_BYTES = 50L * 1024L * 1024L
 
         fun isVersionAtLeast(current: String?, required: String = TARGET_UPSTREAM_VERSION): Boolean {
@@ -129,10 +131,15 @@ class BackendProvisioningManager(private val context: Context) {
         val (_, bundle) = JetskiBundleLoader().validateAndOpen(file, verifyMainJsContent = false)
         val zipLen = bundle?.metadata?.zipLength ?: return null
         val detected = when (zipLen) {
-            JetskiBundleLoader.KNOWN_236_ARM64_ZIP_LENGTH -> TARGET_UPSTREAM_VERSION
+            JetskiBundleLoader.KNOWN_238_ARM64_ZIP_LENGTH -> TARGET_UPSTREAM_VERSION
+            JetskiBundleLoader.KNOWN_236_ARM64_ZIP_LENGTH -> LEGACY_236_VERSION
             JetskiBundleLoader.KNOWN_235_ARM64_ZIP_LENGTH -> "2.35.2"
             JetskiBundleLoader.KNOWN_ARM64_ZIP_LENGTH -> "2.32.1"
-            else -> if (file.length() == EXPECTED_BACKEND_SIZE) TARGET_UPSTREAM_VERSION else null
+            else -> when (file.length()) {
+                EXPECTED_BACKEND_SIZE -> TARGET_UPSTREAM_VERSION
+                LEGACY_236_BACKEND_SIZE -> LEGACY_236_VERSION
+                else -> null
+            }
         }
         if (file == backendBinary) {
             cachedBinaryFingerprint = fp
@@ -144,16 +151,19 @@ class BackendProvisioningManager(private val context: Context) {
 
     fun getInstalledBackendVersion(): String? {
         if (!isProvisioned()) return null
+        val binaryDetected = detectVersionFromBinary(backendBinary)
+        if (!binaryDetected.isNullOrBlank()) {
+            val recorded = runCatching { backendVersionFile.readText().trim() }.getOrNull()
+            if (recorded != binaryDetected) {
+                saveInstalledBackendVersion(binaryDetected)
+            }
+            return binaryDetected
+        }
         val recorded = runCatching { backendVersionFile.readText().trim() }
             .getOrNull()
             ?.takeIf { it.isNotEmpty() }
         if (recorded != null) {
             return recorded
-        }
-        val binaryDetected = detectVersionFromBinary(backendBinary)
-        if (!binaryDetected.isNullOrBlank()) {
-            saveInstalledBackendVersion(binaryDetected)
-            return binaryDetected
         }
         return null
     }
@@ -274,10 +284,16 @@ class BackendProvisioningManager(private val context: Context) {
             // 1.2 Ensure static hosts and DNS configuration for unprivileged PRoot networking
             ensureDnsAndHostsConfiguration()
 
-            // 1.3 Ensure Python 3, Node.js, and Git ARM64 runtimes are provisioned inside rootfs (non-fatal if offline)
-            ensurePythonProvisioned(onProgress)
-            ensureNodeProvisioned(onProgress)
-            ensureGitProvisioned(onProgress)
+            // 1.3 Ensure Python 3, Node.js, and Git ARM64 runtimes are provisioned inside rootfs.
+            // Fast path: on existing installs (auto-start), never block startup for up to 120s on apt-get or
+            // runtime downloads; LocalBackendLifecycleManager provisions missing tools asynchronously in background.
+            ensureCurlShim()
+            val shouldProvisionToolchainsSync = forceRedownload || !isProvisioned()
+            if (shouldProvisionToolchainsSync) {
+                ensurePythonProvisioned(onProgress)
+                ensureNodeProvisioned(onProgress)
+                ensureGitProvisioned(onProgress)
+            }
 
             // 2. Check if destination binary is already valid (auto-start does not force-upgrade without user consent)
             if (!forceRedownload && downloadUrlOverride.isNullOrBlank() &&
@@ -317,14 +333,14 @@ class BackendProvisioningManager(private val context: Context) {
                 downloadUrlOverride.trim()
             } else {
                 onProgress?.invoke(
-                    ProvisioningStatus.Progress("Resolving", 39, "Checking latest Antigravity release from Google...")
+                    ProvisioningStatus.Progress("Resolving", 44, "Checking latest Antigravity release from Google...")
                 )
                 val latest = resolveLatestRelease()
                 resolvedVersionHint = latest.version
                 onProgress?.invoke(
                     ProvisioningStatus.Progress(
                         "Downloading",
-                        40,
+                        45,
                         "Downloading official runtime v${latest.version}..."
                     )
                 )
@@ -332,7 +348,7 @@ class BackendProvisioningManager(private val context: Context) {
             }
 
             downloadBackendBinary(resolvedUrl, expectedSha256) { pct ->
-                val mappedPct = 40 + (pct * 52 / 100)
+                val mappedPct = 45 + (pct * 50 / 100)
                 onProgress?.invoke(
                     ProvisioningStatus.Progress("Downloading", mappedPct, "Downloading backend runtime: $pct%")
                 )
@@ -868,7 +884,7 @@ class BackendProvisioningManager(private val context: Context) {
         try {
             if (!pythonExec.exists()) {
                 onProgress?.invoke(
-                    ProvisioningStatus.Progress("Python", 20, "Installing Python 3.12 runtime for code execution...")
+                    ProvisioningStatus.Progress("Python", 25, "Installing Python 3.12 runtime for code execution...")
                 )
                 File(rootfsDir, "usr/local").mkdirs()
                 onProgress?.invoke(
@@ -876,11 +892,11 @@ class BackendProvisioningManager(private val context: Context) {
                 )
                 downloadWithRedirects(PYTHON_STANDALONE_URL, tempArchive) { pct ->
                     onProgress?.invoke(
-                        ProvisioningStatus.Progress("Python", 26 + (pct / 10), "Downloading Python 3.12 runtime: $pct%")
+                        ProvisioningStatus.Progress("Python", 26 + (pct * 5 / 100), "Downloading Python 3.12 runtime: $pct%")
                     )
                 }
                 onProgress?.invoke(
-                    ProvisioningStatus.Progress("Python", 37, "Extracting Python 3.12 runtime...")
+                    ProvisioningStatus.Progress("Python", 31, "Extracting Python 3.12 runtime...")
                 )
                 tempArchive.inputStream().use { fis ->
                     GZIPInputStream(fis, BUFFER_SIZE).use { gzis ->
@@ -927,15 +943,15 @@ class BackendProvisioningManager(private val context: Context) {
         try {
             if (!nodeExec.exists()) {
                 onProgress?.invoke(
-                    ProvisioningStatus.Progress("Node.js", 38, "Downloading Node.js ARM64 runtime...")
+                    ProvisioningStatus.Progress("Node.js", 32, "Downloading Node.js ARM64 runtime...")
                 )
                 downloadWithRedirects(NODE_STANDALONE_URL, tempArchive) { pct ->
                     onProgress?.invoke(
-                        ProvisioningStatus.Progress("Node.js", 38, "Downloading Node.js runtime: $pct%")
+                        ProvisioningStatus.Progress("Node.js", 32 + (pct * 4 / 100), "Downloading Node.js runtime: $pct%")
                     )
                 }
                 onProgress?.invoke(
-                    ProvisioningStatus.Progress("Node.js", 39, "Extracting Node.js runtime...")
+                    ProvisioningStatus.Progress("Node.js", 36, "Extracting Node.js runtime...")
                 )
                 File(rootfsDir, "usr/local").mkdirs()
                 java.util.zip.GZIPInputStream(tempArchive.inputStream().buffered()).use { gzis ->
@@ -961,26 +977,120 @@ class BackendProvisioningManager(private val context: Context) {
     }
 
     /**
-     * Installs Debian `git` inside the PRoot rootfs via `apt-get` (with sandbox disabled)
-     * so users can clone and manage Git repositories locally on device.
+     * Ensures a Python-backed `/usr/local/bin/curl` fallback exists whenever real `/usr/bin/curl`
+     * has not been installed yet so plugin CLI bootstrap scripts (such as `gdrive`) can download
+     * their Linux ARM64 helpers immediately inside PRoot.
+     */
+    fun ensureCurlShim() {
+        try {
+            val realCurl = File(rootfsDir, "usr/bin/curl")
+            val pythonExec = File(rootfsDir, "usr/local/python/bin/python3")
+            val usrBinPython = File(rootfsDir, "usr/bin/python3")
+            if (realCurl.exists() || (!pythonExec.exists() && !usrBinPython.exists())) {
+                return
+            }
+            val pyPath = if (usrBinPython.exists()) "/usr/bin/python3" else "/usr/local/python/bin/python3"
+            val shimFile = File(rootfsDir, "usr/local/bin/curl")
+            val current = if (shimFile.isFile) runCatching { shimFile.readText() }.getOrNull() else null
+            if (current != null && current.contains("AGY_CURL_SHIM_V1")) return
+            shimFile.parentFile?.mkdirs()
+            shimFile.writeText(
+                """#!$pyPath
+# AGY_CURL_SHIM_V1
+import os, sys, ssl, urllib.request, urllib.error
+
+args = sys.argv[1:]
+out_file = None
+remote_name = False
+fail_err = False
+head_only = False
+silent = False
+headers = {}
+url = None
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("-o", "--output") and i + 1 < len(args):
+        out_file = args[i + 1]; i += 2; continue
+    elif a in ("-H", "--header") and i + 1 < len(args):
+        hdr = args[i + 1]
+        if ":" in hdr:
+            k, v = hdr.split(":", 1)
+            headers[k.strip()] = v.strip()
+        i += 2; continue
+    elif a in ("-A", "--user-agent") and i + 1 < len(args):
+        headers["User-Agent"] = args[i + 1]; i += 2; continue
+    elif a in ("--connect-timeout", "--max-time", "--retry", "--retry-delay") and i + 1 < len(args):
+        i += 2; continue
+    elif a.startswith("-") and len(a) > 1 and not a.startswith("--"):
+        for ch in a[1:]:
+            if ch == "f": fail_err = True
+            elif ch == "s": silent = True
+            elif ch == "O": remote_name = True
+            elif ch == "I": head_only = True
+        i += 1; continue
+    elif a == "--fail": fail_err = True
+    elif a == "--silent": silent = True
+    elif a == "--remote-name": remote_name = True
+    elif a == "--head": head_only = True
+    elif a in ("-L", "--location", "-S", "--show-error"): pass
+    elif not a.startswith("-") and url is None:
+        url = a
+    i += 1
+
+if not url:
+    sys.exit(2)
+
+ca_file = "/etc/ssl/certs/ca-certificates.crt"
+ctx = ssl.create_default_context(cafile=ca_file) if os.path.exists(ca_file) else ssl.create_default_context()
+headers.setdefault("User-Agent", "curl/8.5.0")
+req = urllib.request.Request(url, headers=headers, method="HEAD" if head_only else "GET")
+try:
+    with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
+        data = b"" if head_only else resp.read()
+        target = out_file or (os.path.basename(url.split("?")[0]) or "index.html" if remote_name else None)
+        if target:
+            with open(target, "wb") as f:
+                f.write(data)
+        elif not head_only:
+            sys.stdout.buffer.write(data)
+except Exception as e:
+    if not silent:
+        sys.stderr.write(f"curl shim error: {e}\n")
+    sys.exit(1 if fail_err else 22)
+""".trimIndent() + "\n"
+            )
+            shimFile.setExecutable(true, false)
+            Log.i(TAG, "Installed Python fallback curl shim at ${shimFile.absolutePath}")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to install curl shim: ${e.message}")
+        }
+    }
+
+    /**
+     * Installs Debian `git` and `curl` inside the PRoot rootfs via `apt-get` (with sandbox disabled)
+     * so users can clone repositories and plugin scripts (such as Google Drive) work out of the box.
      */
     fun ensureGitProvisioned(onProgress: ((ProvisioningStatus.Progress) -> Unit)? = null) {
+        ensureCurlShim()
         val gitExec = File(rootfsDir, "usr/bin/git")
-        if (gitExec.exists()) {
+        val curlExec = File(rootfsDir, "usr/bin/curl")
+        if (gitExec.exists() && curlExec.exists()) {
             return
         }
         val nativeLibDir = context.applicationInfo.nativeLibraryDir
         val prootBin = File(nativeLibDir, "libproot.so")
         if (!prootBin.exists()) {
-            Log.w(TAG, "Skipping git provisioning: libproot.so not found at ${prootBin.absolutePath}")
+            Log.w(TAG, "Skipping git/curl provisioning: libproot.so not found at ${prootBin.absolutePath}")
             return
         }
         try {
             ensureDnsAndHostsConfiguration()
             val loaderBin = File(nativeLibDir, "libproot_loader.so")
-            onProgress?.invoke(
-                ProvisioningStatus.Progress("Git", 39, "Installing Git inside Debian runtime...")
-            )
+            var currentPct = 37
+            var currentDetail = "Updating Debian package index for Git & curl..."
+            onProgress?.invoke(ProvisioningStatus.Progress("Git & Tools", currentPct, currentDetail))
+
             val cmd = listOf(
                 prootBin.absolutePath,
                 "-0",
@@ -991,9 +1101,11 @@ class BackendProvisioningManager(private val context: Context) {
                 "/bin/sh",
                 "-c",
                 "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; " +
-                    "chmod -R u+rwX /var/lib/dpkg 2>/dev/null || true; " +
+                    "chmod -R u+rwX /var/lib/dpkg /var/cache/apt /var/lib/apt 2>/dev/null || true; " +
+                    "rm -f /var/lib/dpkg/status-old /var/lib/dpkg/lock /var/lib/dpkg/lock-frontend /var/cache/apt/archives/lock /var/lib/apt/lists/lock 2>/dev/null || true; " +
+                    "DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true; " +
                     "apt-get -o APT::Sandbox::User=root update && " +
-                    "DEBIAN_FRONTEND=noninteractive apt-get -o APT::Sandbox::User=root install -y --no-install-recommends git"
+                    "DEBIAN_FRONTEND=noninteractive apt-get -o APT::Sandbox::User=root install -y --no-install-recommends git curl ca-certificates"
             )
             val pb = ProcessBuilder(cmd).redirectErrorStream(true)
             pb.environment().apply {
@@ -1003,18 +1115,74 @@ class BackendProvisioningManager(private val context: Context) {
                 put("PROOT_NO_SECCOMP", "1")
             }
             val proc = pb.start()
-            val output = proc.inputStream.bufferedReader().readText()
-            val finished = proc.waitFor(120, java.util.concurrent.TimeUnit.SECONDS)
+            val tailOutput = StringBuilder()
+            val tickerRunning = java.util.concurrent.atomic.AtomicBoolean(true)
+            val ticker = Thread {
+                var ticks = 0
+                while (tickerRunning.get() && proc.isAlive) {
+                    try { Thread.sleep(1600) } catch (_: InterruptedException) { break }
+                    if (!tickerRunning.get()) break
+                    ticks++
+                    if (currentPct < 43) {
+                        currentPct++
+                    }
+                    val suffix = ".".repeat((ticks % 3) + 1)
+                    onProgress?.invoke(
+                        ProvisioningStatus.Progress("Git & Tools", currentPct, "$currentDetail$suffix")
+                    )
+                }
+            }.apply { start() }
+
+            try {
+                proc.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { raw ->
+                        val line = raw.trim()
+                        if (line.isNotEmpty()) {
+                            if (tailOutput.length > 1200) tailOutput.delete(0, 600)
+                            tailOutput.append(line).append('\n')
+                            val updatedMsg = when {
+                                line.startsWith("Hit:") || line.startsWith("Get:") ->
+                                    "Fetching package lists & archives...".also { if (currentPct < 39) currentPct = 39 }
+                                line.contains("Reading package lists", ignoreCase = true) ->
+                                    "Resolving Git & curl dependencies...".also { if (currentPct < 40) currentPct = 40 }
+                                line.startsWith("Unpacking ", ignoreCase = true) -> {
+                                    val pkg = line.removePrefix("Unpacking ").substringBefore(" ").take(24)
+                                    if (currentPct < 42) currentPct = 42
+                                    "Unpacking $pkg..."
+                                }
+                                line.startsWith("Setting up ", ignoreCase = true) -> {
+                                    val pkg = line.removePrefix("Setting up ").substringBefore(" ").take(24)
+                                    currentPct = 43
+                                    "Configuring $pkg..."
+                                }
+                                else -> null
+                            }
+                            if (updatedMsg != null && updatedMsg != currentDetail) {
+                                currentDetail = updatedMsg
+                                onProgress?.invoke(
+                                    ProvisioningStatus.Progress("Git & Tools", currentPct, currentDetail)
+                                )
+                            }
+                        }
+                    }
+                }
+            } finally {
+                tickerRunning.set(false)
+                ticker.interrupt()
+            }
+
+            val finished = proc.waitFor(45, java.util.concurrent.TimeUnit.SECONDS)
             if (!finished) {
                 proc.destroyForcibly()
-                Log.w(TAG, "Git provisioning timed out")
+                Log.w(TAG, "Git/curl provisioning timed out")
             } else if (proc.exitValue() != 0) {
-                Log.w(TAG, "Git provisioning exited ${proc.exitValue()}: ${output.takeLast(400)}")
+                Log.w(TAG, "Git/curl provisioning exited ${proc.exitValue()}: ${tailOutput.toString().takeLast(400)}")
             } else {
-                Log.i(TAG, "Provisioned git inside PRoot at ${gitExec.absolutePath}")
+                Log.i(TAG, "Provisioned git & curl inside PRoot")
             }
+            onProgress?.invoke(ProvisioningStatus.Progress("Git & Tools", 43, "Git & curl tools ready."))
         } catch (e: Exception) {
-            Log.w(TAG, "Git provisioning failed (non-fatal): ${e.message}")
+            Log.w(TAG, "Git/curl provisioning failed (non-fatal): ${e.message}")
         }
     }
 
@@ -1108,8 +1276,8 @@ class BackendProvisioningManager(private val context: Context) {
 
             val guide = buildString {
                 append("# Execution Environment: Android PRoot (Debian 12 ARM64)\n")
-                append("- **Direct Command Execution**: Android PRoot cannot create nested namespaces or execute sandboxed sub-wrappers (`EPERM`). All shell executions with `run_command` MUST use `BypassSandbox: true` by default.\n")
-                append("- **Do Not Attempt Sandboxed Mode First**: Do not try `BypassSandbox: false` or standard sandbox wrappers, as every invocation will abort with `operation not permitted`.\n")
+                append("- **Direct Command Execution**: Android PRoot cannot create nested namespaces or execute sandboxed sub-wrappers (`EPERM`). All shell executions with `run_command` — **including ALL plugin CLIs (`gdrive`, `gmail`, `gcloud`, etc.)** — MUST use `BypassSandbox: true`.\n")
+                append("- **Do Not Attempt Sandboxed Mode First**: Never run `run_command` with `BypassSandbox: false` (or omit `BypassSandbox`) for any command or plugin CLI, as every sandboxed invocation aborts with `fork/exec /usr/bin/language_server: operation not permitted`.\n")
                 append("- **Environment**: Single unprivileged user space. Python (`/usr/bin/python3`), Node.js (`/usr/bin/node`), and standard coreutils are directly accessible in `/bin`/`/usr/bin`.\n\n")
                 append("## Command Execution\n")
                 append("- Use `run_command` with `BypassSandbox: true` and `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`. Shell: $bashStatus.\n")

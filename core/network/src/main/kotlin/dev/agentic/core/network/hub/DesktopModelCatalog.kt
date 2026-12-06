@@ -44,27 +44,7 @@ object DesktopModelCatalog {
     )
 
     val DESKTOP_MODELS: List<DesktopModelSpec> = listOf(
-        // 1. Gemini 4 Argon (Low / Medium [New] / High)
-        DesktopModelSpec(
-            label = "Gemini 4 Argon (Low)",
-            modelEnum = "MODEL_PLACEHOLDER_M419",
-            supportsImages = true,
-            quotaGroupName = "Gemini 4 Argon"
-        ),
-        DesktopModelSpec(
-            label = "Gemini 4 Argon (Medium)",
-            modelEnum = "MODEL_PLACEHOLDER_M418",
-            supportsImages = true,
-            tagTitle = "New",
-            quotaGroupName = "Gemini 4 Argon"
-        ),
-        DesktopModelSpec(
-            label = "Gemini 4 Argon (High)",
-            modelEnum = "MODEL_PLACEHOLDER_M417",
-            supportsImages = true,
-            quotaGroupName = "Gemini 4 Argon"
-        ),
-        // 2. Gemini 3.8 Flash (Low / Medium / High)
+        // 1. Gemini 3.8 Flash (Low / Medium / High)
         DesktopModelSpec(
             label = "Gemini 3.8 Flash (Low)",
             modelEnum = "MODEL_PLACEHOLDER_M320",
@@ -84,7 +64,7 @@ object DesktopModelCatalog {
             isRecommended = true,
             quotaGroupName = "Gemini Models"
         ),
-        // 3. Claude Opus 5.5 (Low / Medium [New] / High)
+        // 2. Claude Opus 5.5 (Low / Medium [New] / High)
         DesktopModelSpec(
             label = "Claude Opus 5.5 (Low)",
             modelEnum = "MODEL_PLACEHOLDER_M400",
@@ -104,7 +84,7 @@ object DesktopModelCatalog {
             supportsImages = true,
             quotaGroupName = "Claude and GPT models"
         ),
-        // 4. Claude Sonnet 5.5 (Low / Medium [New] / High)
+        // 3. Claude Sonnet 5.5 (Low / Medium [New] / High)
         DesktopModelSpec(
             label = "Claude Sonnet 5.5 (Low)",
             modelEnum = "MODEL_PLACEHOLDER_M403",
@@ -124,7 +104,7 @@ object DesktopModelCatalog {
             supportsImages = true,
             quotaGroupName = "Claude and GPT models"
         ),
-        // 5. GPT-OSS 120B (Medium) [Notice]
+        // 4. GPT-OSS 120B (Medium) [Notice]
         DesktopModelSpec(
             label = "GPT-OSS 120B (Medium)",
             modelEnum = "MODEL_OPENAI_GPT_OSS_120B_MEDIUM",
@@ -133,7 +113,7 @@ object DesktopModelCatalog {
             tagDescription = "Open-weight model hosted by Antigravity.",
             quotaGroupName = "Claude and GPT models"
         ),
-        // 6. Gemini 4 Carbon [Unavailable - Ultra plan subscribers]
+        // 5. Gemini 4 Carbon [Unavailable - Ultra plan subscribers]
         DesktopModelSpec(
             label = "Gemini 4 Carbon",
             modelEnum = "MODEL_PLACEHOLDER_M670",
@@ -148,8 +128,7 @@ object DesktopModelCatalog {
 
     val DESKTOP_QUOTA_GROUP_ORDER = listOf(
         "Gemini Models",
-        "Claude and GPT models",
-        "Gemini 4 Argon"
+        "Claude and GPT models"
     )
 
     private val ARGON_MODEL_ENUMS = setOf(
@@ -479,11 +458,11 @@ object DesktopModelCatalog {
             }
 
             else -> buildJsonObject {
-                put("displayName", "Gemini 4 Argon")
-                put("description", "Quota limits for Gemini 4 Argon")
+                put("displayName", groupName)
+                put("description", "Quota limits for $groupName")
                 put("buckets", buildJsonArray {
                     add(buildBucket(
-                        bucketId = "gemini-4-argon-weekly",
+                        bucketId = "${groupName.lowercase().replace(" ", "-")}-weekly",
                         displayName = "Weekly limit",
                         window = "weekly",
                         description = "Weekly usage limit",
@@ -533,6 +512,7 @@ object DesktopModelCatalog {
         for (el in existingGroups) {
             val grp = normalizeQuotaGroupBuckets(el.jsonObject)
             val name = grp["displayName"]?.jsonPrimitive?.content
+            if (name?.contains("Argon", ignoreCase = true) == true) continue
             val matchedOrderName = DESKTOP_QUOTA_GROUP_ORDER.firstOrNull { it.equals(name, ignoreCase = true) }
             if (matchedOrderName != null) {
                 byDisplayName[matchedOrderName] = grp

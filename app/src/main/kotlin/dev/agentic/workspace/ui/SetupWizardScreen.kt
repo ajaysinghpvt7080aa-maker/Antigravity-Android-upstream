@@ -3,7 +3,23 @@ package dev.agentic.workspace.ui
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Security
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -102,10 +118,12 @@ fun SetupWizardScreen(
     modeManager: JetskiFrontendModeManager,
     backendLifecycleManager: LocalBackendLifecycleManager?,
     rpcHandler: LanguageServerGrpcWebHandler?,
+    secretStorage: dev.agentic.core.data.KeystoreSecretStorage? = null,
     onSetupComplete: () -> Unit,
     onSkipToFallback: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
 
@@ -122,13 +140,47 @@ fun SetupWizardScreen(
     var customKeyInput by remember { mutableStateOf("") }
     var showLicenses by remember { mutableStateOf(false) }
 
-    val googleSans = remember {
-        val tf = runCatching {
-            val file = File("/product/fonts/GoogleSans-Regular.ttf")
-            if (file.exists() && file.canRead()) android.graphics.Typeface.createFromFile(file)
-            else android.graphics.Typeface.create("google-sans", android.graphics.Typeface.NORMAL)
-        }.getOrNull()
-        if (tf != null) FontFamily(tf) else FontFamily.SansSerif
+    val googleFamilies = rememberGoogleSansFamilies()
+    val googleSans = googleFamilies.regular
+
+    var permStatus by remember {
+        mutableStateOf(dev.agentic.core.designsystem.AppPermissionsHelper.getStatus(context))
+    }
+    var showGitSignInDialog by remember { mutableStateOf(false) }
+    var showPostSetupCards by remember { mutableStateOf(false) }
+    var linkedGitName by remember { mutableStateOf(secretStorage?.getGitUserName().orEmpty()) }
+    var linkedGitEmail by remember { mutableStateOf(secretStorage?.getGitUserEmail().orEmpty()) }
+    var isGitLinked by remember {
+        mutableStateOf(!secretStorage?.getGitPat().isNullOrBlank() || !secretStorage?.getSshPrivateKey().isNullOrBlank())
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                permStatus = dev.agentic.core.designsystem.AppPermissionsHelper.getStatus(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val runtimePermsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val next = dev.agentic.core.designsystem.AppPermissionsHelper.getStatus(context)
+        permStatus = next
+        if (!next.hasAllFilesAccess) {
+            dev.agentic.core.designsystem.AppPermissionsHelper.launchAllFilesAccessSettings(context)
+        }
+    }
+
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                permStatus = dev.agentic.core.designsystem.AppPermissionsHelper.getStatus(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(Unit) {
@@ -165,6 +217,15 @@ fun SetupWizardScreen(
                 progressPercent = 99
                 progressMessage = "Starting local language server..."
             }
+            if (secretStorage != null) {
+                dev.agentic.core.network.hub.GitWorkspaceManager.materializeGitCredentials(
+                    rootfsDir = provisioningManager.rootfsDir,
+                    pat = secretStorage.getGitPat(),
+                    sshPrivateKey = secretStorage.getSshPrivateKey(),
+                    gitUserName = secretStorage.getGitUserName(),
+                    gitUserEmail = secretStorage.getGitUserEmail()
+                )
+            }
             backendLifecycleManager?.startBackend()
             Result.success(Unit)
         } catch (e: Exception) {
@@ -195,8 +256,13 @@ fun SetupWizardScreen(
             if (res.isSuccess) {
                 val fin = finalizeProvisionedBinary(res.getOrThrow())
                 if (fin.isSuccess) {
+                    permStatus = dev.agentic.core.designsystem.AppPermissionsHelper.getStatus(context)
                     isWorking = false
-                    onSetupComplete()
+                    if (!permStatus.allGranted || !isGitLinked) {
+                        showPostSetupCards = true
+                    } else {
+                        onSetupComplete()
+                    }
                 } else {
                     isWorking = false
                     errorMessage = fin.exceptionOrNull()?.message ?: "Failed to finalize workspace."
@@ -236,7 +302,12 @@ fun SetupWizardScreen(
                     val fin = finalizeProvisionedBinary(res.getOrThrow())
                     isWorking = false
                     if (fin.isSuccess) {
-                        onSetupComplete()
+                        permStatus = dev.agentic.core.designsystem.AppPermissionsHelper.getStatus(context)
+                        if (!permStatus.allGranted || !isGitLinked) {
+                            showPostSetupCards = true
+                        } else {
+                            onSetupComplete()
+                        }
                     } else {
                         errorMessage = fin.exceptionOrNull()?.message ?: "Failed to extract UI bundle."
                     }
@@ -248,6 +319,60 @@ fun SetupWizardScreen(
         }
     }
 
+    AnimatedContent(
+        targetState = isWorking || showPostSetupCards,
+        transitionSpec = { fadeIn(tween(380)).togetherWith(fadeOut(tween(240))) },
+        label = "setupWizardOnboardingTransition"
+    ) { installing ->
+        if (installing) {
+            OnboardingInstallScreen(
+                stage = progressStage,
+                percent = progressPercent,
+                message = progressMessage,
+                targetVersionLabel = latestRelease?.version ?: BackendProvisioningManager.TARGET_UPSTREAM_VERSION,
+                googleFamilies = googleFamilies,
+                showPostSetupCards = showPostSetupCards,
+                permStatus = permStatus,
+                isGitLinked = isGitLinked,
+                linkedGitName = linkedGitName,
+                linkedGitEmail = linkedGitEmail,
+                onEnableAllPermissions = {
+                    val missing = dev.agentic.core.designsystem.AppPermissionsHelper.missingRuntimePermissions(context)
+                    if (missing.isNotEmpty()) {
+                        runtimePermsLauncher.launch(missing)
+                    } else if (!permStatus.hasAllFilesAccess) {
+                        dev.agentic.core.designsystem.AppPermissionsHelper.launchAllFilesAccessSettings(context)
+                    }
+                },
+                onOpenGitSignIn = { showGitSignInDialog = true },
+                onLogoutGit = {
+                    secretStorage?.clearGitPat()
+                    secretStorage?.clearSshPrivateKey()
+                    secretStorage?.saveGitUserIdentity("", "")
+                    dev.agentic.core.designsystem.clearGitProviderSessionCookies()
+                    isGitLinked = false
+                    linkedGitName = ""
+                    linkedGitEmail = ""
+                },
+                onSkipOrContinue = {
+                    showPostSetupCards = false
+                    onSetupComplete()
+                }
+            )
+            if (showGitSignInDialog) {
+                dev.agentic.core.designsystem.GitAccountSignInDialog(
+                    onDismiss = { showGitSignInDialog = false },
+                    onSignedIn = { acct ->
+                        secretStorage?.saveGitPat(acct.pat)
+                        secretStorage?.saveGitUserIdentity(acct.userName, acct.userEmail)
+                        isGitLinked = true
+                        linkedGitName = acct.userName
+                        linkedGitEmail = acct.userEmail
+                        showGitSignInDialog = false
+                    }
+                )
+            }
+        } else {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -296,7 +421,7 @@ fun SetupWizardScreen(
                 modifier = Modifier.padding(horizontal = 12.dp)
             )
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
             // Primary Card: Fetch Latest Official Runtime
             Surface(
@@ -635,6 +760,341 @@ fun SetupWizardScreen(
                         modifier = Modifier.padding(12.dp)
                     )
                 }
+            }
+        }
+    }
+        }
+    }
+}
+
+@Composable
+private fun OnboardingInstallScreen(
+    stage: String,
+    percent: Int,
+    message: String,
+    targetVersionLabel: String,
+    googleFamilies: GoogleSansFamilies,
+    showPostSetupCards: Boolean,
+    permStatus: dev.agentic.core.designsystem.AppPermissionsStatus,
+    isGitLinked: Boolean,
+    linkedGitName: String,
+    linkedGitEmail: String,
+    onEnableAllPermissions: () -> Unit,
+    onOpenGitSignIn: () -> Unit,
+    onLogoutGit: () -> Unit,
+    onSkipOrContinue: () -> Unit
+) {
+    val smoothProgress by animateFloatAsState(
+        targetValue = (percent.coerceIn(0, 100) / 100f),
+        animationSpec = tween(durationMillis = 420),
+        label = "onboardingProgress"
+    )
+    val headline = when {
+        showPostSetupCards -> "Almost ready"
+        percent >= 95 -> "Launching Antigravity..."
+        percent >= 45 -> "Installing Antigravity..."
+        percent >= 25 -> "Setting up developer tools..."
+        else -> "Preparing workspace..."
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF06070B))
+    ) {
+        // DMCA-free custom fluid aurora glow concentrated at bottom edge
+        CleanRoomAuroraGlow(modifier = Modifier.fillMaxSize())
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Top subtle version pill
+            Box(
+                modifier = Modifier
+                    .padding(top = 8.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xFF141824).copy(alpha = 0.85f))
+                    .border(1.dp, Color(0xFF4285F4).copy(alpha = 0.28f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = "ANTIGRAVITY v$targetVersionLabel",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = googleFamilies.medium,
+                        letterSpacing = 1.6.sp
+                    ),
+                    color = Color(0xFF9EC2FF)
+                )
+            }
+
+            AnimatedContent(
+                targetState = showPostSetupCards,
+                transitionSpec = {
+                    (fadeIn(tween(420)) +
+                        slideInVertically(tween(420, easing = FastOutSlowInEasing)) { it / 7 } +
+                        scaleIn(tween(420), initialScale = 0.96f))
+                        .togetherWith(fadeOut(tween(240)))
+                },
+                label = "postSetupStepTransition",
+                modifier = Modifier.fillMaxWidth()
+            ) { isReadyStep ->
+                if (!isReadyStep) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        AntigravityArchEmblem(modifier = Modifier.size(68.dp))
+                        Spacer(modifier = Modifier.height(26.dp))
+                        Text(
+                            text = headline,
+                            style = MaterialTheme.typography.headlineSmall.copy(
+                                fontFamily = googleFamilies.bold,
+                                fontSize = 24.sp
+                            ),
+                            color = Color.White,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = message.ifBlank { "Configuring local Linux ARM64 workspace..." },
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = googleFamilies.regular
+                            ),
+                            color = Color(0xFFC4C7C5),
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(28.dp))
+                        LinearProgressIndicator(
+                            progress = { smoothProgress },
+                            modifier = Modifier
+                                .fillMaxWidth(0.82f)
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = Color(0xFF4285F4),
+                            trackColor = Color(0xFF1A1F2C)
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(0.82f),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = stage.ifBlank { "Setup" },
+                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = googleFamilies.medium),
+                                color = Color(0xFF8AB4F8)
+                            )
+                            Text(
+                                text = "${percent.coerceIn(0, 100)}%",
+                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = googleFamilies.bold),
+                                color = Color.White
+                            )
+                        }
+                    }
+                } else {
+                    val permBorderColor by animateColorAsState(
+                        targetValue = if (permStatus.allGranted) AgSuccess.copy(alpha = 0.6f) else Color(0xFF4285F4).copy(alpha = 0.4f),
+                        animationSpec = tween(300),
+                        label = "permBorder"
+                    )
+                    val gitBorderColor by animateColorAsState(
+                        targetValue = if (isGitLinked) AgSuccess.copy(alpha = 0.6f) else Color(0xFF2B3142),
+                        animationSpec = tween(300),
+                        label = "gitBorder"
+                    )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        AntigravityArchEmblem(modifier = Modifier.size(54.dp))
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                            text = "Finish Setup",
+                            style = MaterialTheme.typography.headlineSmall.copy(
+                                fontFamily = googleFamilies.bold,
+                                fontSize = 23.sp
+                            ),
+                            color = Color.White,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Grant device permissions and connect Git for seamless mobile coding.",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleFamilies.regular),
+                            color = Color(0xFFC4C7C5),
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(20.dp))
+
+                        // Card 1: Enable all Permissions
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color(0xFF121621).copy(alpha = 0.92f),
+                            border = BorderStroke(1.dp, permBorderColor)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Icon(
+                                            imageVector = if (permStatus.allGranted) Icons.Default.CheckCircle else Icons.Default.Security,
+                                            contentDescription = null,
+                                            tint = if (permStatus.allGranted) AgSuccess else Color(0xFF8AB4F8),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text(
+                                            text = "Enable all Permissions",
+                                            style = MaterialTheme.typography.titleSmall.copy(
+                                                fontFamily = googleFamilies.medium,
+                                                fontWeight = FontWeight.SemiBold
+                                            ),
+                                            color = Color.White
+                                        )
+                                    }
+                                    Text(
+                                        text = if (permStatus.allGranted) "Granted" else "Required",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleFamilies.medium),
+                                        color = if (permStatus.allGranted) AgSuccess else Color(0xFF8AB4F8)
+                                    )
+                                }
+                                Text(
+                                    text = "Enables All Files Access, Microphone voice input, and Notifications.",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleFamilies.regular),
+                                    color = AgMutedText
+                                )
+                                if (!permStatus.allGranted) {
+                                    Button(
+                                        onClick = onEnableAllPermissions,
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A73E8)),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Enable all Permissions", fontFamily = googleFamilies.medium, color = Color.White)
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        // Card 2: Login with Git
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color(0xFF121621).copy(alpha = 0.92f),
+                            border = BorderStroke(1.dp, gitBorderColor)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Icon(
+                                            imageVector = if (isGitLinked) Icons.Default.CheckCircle else Icons.Default.Code,
+                                            contentDescription = null,
+                                            tint = if (isGitLinked) AgSuccess else Color(0xFF9EC2FF),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text(
+                                            text = "Login with Git",
+                                            style = MaterialTheme.typography.titleSmall.copy(
+                                                fontFamily = googleFamilies.medium,
+                                                fontWeight = FontWeight.SemiBold
+                                            ),
+                                            color = Color.White
+                                        )
+                                    }
+                                    Text(
+                                        text = if (isGitLinked) "Connected" else "Optional",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleFamilies.medium),
+                                        color = if (isGitLinked) AgSuccess else AgMutedText
+                                    )
+                                }
+                                Text(
+                                    text = if (isGitLinked) {
+                                        "Signed in as ${linkedGitName.ifBlank { "Git Account" }}${if (linkedGitEmail.isNotBlank()) " ($linkedGitEmail)" else ""}"
+                                    } else {
+                                        "Sign in with GitHub (supports Google Sign-In) or GitLab for git push/pull."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleFamilies.regular),
+                                    color = if (isGitLinked) AgSuccess else AgMutedText
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    androidx.compose.material3.OutlinedButton(
+                                        onClick = onOpenGitSignIn,
+                                        border = BorderStroke(1.dp, Color(0xFF4285F4).copy(alpha = 0.55f)),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            if (isGitLinked) "Switch Git Account" else "Login with Git",
+                                            fontFamily = googleFamilies.medium,
+                                            color = Color.White
+                                        )
+                                    }
+                                    if (isGitLinked) {
+                                        androidx.compose.material3.OutlinedButton(
+                                            onClick = onLogoutGit,
+                                            border = BorderStroke(1.dp, AgCardBorder),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Text("Log out", fontFamily = googleFamilies.regular, color = AgMutedText)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (showPostSetupCards) {
+                Button(
+                    onClick = onSkipOrContinue,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (permStatus.allGranted && isGitLinked) Color(0xFF1A73E8) else Color(0xFF1E2433)
+                    ),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .fillMaxWidth(0.7f)
+                        .height(46.dp)
+                ) {
+                    Text(
+                        text = if (permStatus.allGranted || isGitLinked) "Continue" else "Skip",
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontFamily = googleFamilies.medium,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = Color.White
+                    )
+                }
+            } else {
+                // Bottom cycling tips anchored cleanly over the aurora luminescence
+                CyclingLoadingTip(
+                    fontFamily = googleFamilies.regular,
+                    modifier = Modifier.padding(bottom = 12.dp)
+                )
             }
         }
     }

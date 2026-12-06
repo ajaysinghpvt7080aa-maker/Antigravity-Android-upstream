@@ -50,17 +50,13 @@ class DesktopModelsAndQuotaVerificationTest {
     }
 
     @Test
-    fun `verify all 14 desktop model configs are present in DesktopModelCatalog with correct metadata`() {
-        assertEquals(14, DesktopModelCatalog.DESKTOP_MODELS.size)
+    fun `verify all current desktop model configs are present in DesktopModelCatalog without Argon`() {
+        assertEquals(11, DesktopModelCatalog.DESKTOP_MODELS.size)
 
-        // 1. Gemini 4 Argon
-        val argonConfigs = DesktopModelCatalog.DESKTOP_MODELS.filter { it.label.startsWith("Gemini 4 Argon") }
-        assertEquals(3, argonConfigs.size)
-        assertTrue(argonConfigs.any { it.label == "Gemini 4 Argon (Low)" && it.modelEnum == "MODEL_PLACEHOLDER_M419" })
-        assertTrue(argonConfigs.any { it.label == "Gemini 4 Argon (Medium)" && it.modelEnum == "MODEL_PLACEHOLDER_M418" && it.tagTitle == "New" })
-        assertTrue(argonConfigs.any { it.label == "Gemini 4 Argon (High)" && it.modelEnum == "MODEL_PLACEHOLDER_M417" })
+        val argonConfigs = DesktopModelCatalog.DESKTOP_MODELS.filter { it.label.contains("Argon", ignoreCase = true) }
+        assertTrue("Legacy Gemini 4 Argon models must be removed", argonConfigs.isEmpty())
 
-        // 2. Gemini 3.8 Flash
+        // 1. Gemini 3.8 Flash
         val flashConfigs = DesktopModelCatalog.DESKTOP_MODELS.filter { it.label.startsWith("Gemini 3.8 Flash") }
         assertEquals(3, flashConfigs.size)
         assertTrue(flashConfigs.any { it.label == "Gemini 3.8 Flash (Low)" && it.modelEnum == "MODEL_PLACEHOLDER_M320" })
@@ -103,7 +99,7 @@ class DesktopModelsAndQuotaVerificationTest {
     }
 
     @Test
-    fun `verify RetrieveUserQuotaSummary returns all 3 desktop groups exactly matching desktop UI`() = runBlocking {
+    fun `verify RetrieveUserQuotaSummary returns current desktop groups without Argon`() = runBlocking {
         val rpcHandler = LanguageServerGrpcWebHandler(
             modelProvider = RecordingModelProvider(),
             isAuthenticatedProvider = { true },
@@ -129,7 +125,7 @@ class DesktopModelsAndQuotaVerificationTest {
 
         val responseObj = root["response"]!!.jsonObject
         val groups = responseObj["groups"]!!.jsonArray
-        assertEquals(3, groups.size)
+        assertEquals(2, groups.size)
 
         val groupMap = groups.map { it.jsonObject }.associateBy { it["displayName"]!!.jsonPrimitive.content }
 
@@ -153,13 +149,7 @@ class DesktopModelsAndQuotaVerificationTest {
         assertTrue(claudeWinMap.containsKey("weekly"))
         assertTrue(claudeWinMap.containsKey("5h"))
 
-        // 3. Gemini 4 Argon
-        val argonGroup = groupMap["Gemini 4 Argon"]
-        assertNotNull("Gemini 4 Argon group must exist", argonGroup)
-        assertEquals("Gemini 4 Argon", argonGroup!!["displayName"]!!.jsonPrimitive.content)
-        val argonBuckets = argonGroup["buckets"]!!.jsonArray
-        assertEquals(1, argonBuckets.size) // weekly limit
-        assertEquals("weekly", argonBuckets[0].jsonObject["window"]!!.jsonPrimitive.content)
+        assertFalse("Removed Gemini 4 Argon quota group must not appear", groupMap.containsKey("Gemini 4 Argon"))
     }
 
     @Test

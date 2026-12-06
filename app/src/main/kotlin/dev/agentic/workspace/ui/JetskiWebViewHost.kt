@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -121,6 +122,14 @@ fun JetskiWebViewHost(
     codeSyntaxTheme: String = "Default",
     layoutEmulation: String = "Auto",
     reloadSignal: Int = 0,
+    showWebPreview: Boolean = false,
+    webPreviewUrl: String = "http://127.0.0.1:3000",
+    forwardedPorts: List<Int> = dev.agentic.feature.browser.DEFAULT_FORWARDED_PORTS,
+    onAddForwardedPort: ((Int) -> Unit)? = null,
+    onOpenWebPreview: ((String) -> Unit)? = null,
+    onCloseWebPreview: (() -> Unit)? = null,
+    isGitLinked: Boolean = false,
+    onRequestGitLogin: ((String) -> Unit)? = null,
     onOpenHostControls: () -> Unit,
     onSwitchToFallbackMode: () -> Unit,
     modifier: Modifier = Modifier
@@ -142,6 +151,7 @@ fun JetskiWebViewHost(
     var loadErrorDescription by remember { mutableStateOf<String?>(null) }
     var isDarkTheme by remember { mutableStateOf(true) }
     var decoratorActive by remember { mutableStateOf(false) }
+    var contentMounted by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     androidx.compose.runtime.LaunchedEffect(reloadSignal, webViewRef) {
         if (reloadSignal > 0 && webViewRef != null) {
@@ -308,7 +318,15 @@ fun JetskiWebViewHost(
 
                     @JavascriptInterface
                     fun reportDecoratorReady(active: Boolean) {
-                        post { decoratorActive = active }
+                        post {
+                            decoratorActive = active
+                            if (active) contentMounted = true
+                        }
+                    }
+
+                    @JavascriptInterface
+                    fun reportContentMounted() {
+                        post { contentMounted = true }
                     }
 
                     @JavascriptInterface
@@ -339,8 +357,26 @@ fun JetskiWebViewHost(
 
                     @JavascriptInterface
                     fun getStatusBarInsetDp(): Float {
+                        val rootInsets = androidx.core.view.ViewCompat.getRootWindowInsets(this@apply)
+                        val insetPx = rootInsets?.getInsets(androidx.core.view.WindowInsetsCompat.Type.statusBars())?.top
+                        if (insetPx != null && insetPx >= 0) {
+                            return insetPx / context.resources.displayMetrics.density
+                        }
                         val res = context.resources
                         val resId = res.getIdentifier("status_bar_height", "dimen", "android")
+                        val px = if (resId > 0) res.getDimensionPixelSize(resId) else 0
+                        return px / res.displayMetrics.density
+                    }
+
+                    @JavascriptInterface
+                    fun getNavBarInsetDp(): Float {
+                        val rootInsets = androidx.core.view.ViewCompat.getRootWindowInsets(this@apply)
+                        val insetPx = rootInsets?.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars())?.bottom
+                        if (insetPx != null && insetPx >= 0) {
+                            return insetPx / context.resources.displayMetrics.density
+                        }
+                        val res = context.resources
+                        val resId = res.getIdentifier("navigation_bar_height", "dimen", "android")
                         val px = if (resId > 0) res.getDimensionPixelSize(resId) else 0
                         return px / res.displayMetrics.density
                     }
@@ -702,6 +738,13 @@ fun JetskiWebViewHost(
                     fun getLayoutEmulation(): String = layoutEmulation
 
                     @JavascriptInterface
+                    fun openWebPreview(url: String) {
+                        mainHandler.post {
+                            onOpenWebPreview?.invoke(url)
+                        }
+                    }
+
+                    @JavascriptInterface
                     fun getStreamProxyPort(): Int {
                         return rpcHandler?.hubProxyHandler?.getOrStartStreamProxyPort() ?: 0
                     }
@@ -744,6 +787,19 @@ fun JetskiWebViewHost(
                     @JavascriptInterface
                     fun getLogs(): String {
                         return "Antigravity Android Standalone Runtime"
+                    }
+
+                    @JavascriptInterface
+                    fun hideKeyboard() {
+                        mainHandler.post {
+                            val imm = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
+                                as? android.view.inputmethod.InputMethodManager
+                            val token = webViewRef?.windowToken
+                                ?: (context as? android.app.Activity)?.window?.decorView?.windowToken
+                            if (token != null) {
+                                imm?.hideSoftInputFromWindow(token, 0)
+                            }
+                        }
                     }
 
                     @JavascriptInterface
@@ -825,60 +881,82 @@ fun JetskiWebViewHost(
                                 }
                                 speechTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                                 speechTimeoutRunnable = null
-                                speechRecognizer?.destroy()
-                                val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
-                                speechRecognizer = recognizer
-                                var insertedFinal = false
-                                var lastPartialText = ""
-                                activeSpeechSettled = false
-                                activeSpeechPartial = ""
-                                recognizer.setRecognitionListener(object : RecognitionListener {
-                                    override fun onReadyForSpeech(params: Bundle?) {}
-                                    override fun onBeginningOfSpeech() {}
-                                    override fun onRmsChanged(rmsdB: Float) {}
-                                    override fun onBufferReceived(buffer: ByteArray?) {}
-                                    override fun onEndOfSpeech() {}
-                                    override fun onError(error: Int) {
-                                        Log.w("JetskiWebViewHost", "SpeechRecognizer error: $error; resetting state")
+                                fun launchRecognizer(retried: Boolean, forceRecreate: Boolean = false) {
+                                    if (forceRecreate) {
+                                        speechRecognizer?.destroy()
+                                        speechRecognizer = null
+                                    } else if (!activeSpeechSettled) {
+                                        runCatching { speechRecognizer?.cancel() }
+                                    }
+                                    val recognizer = speechRecognizer ?: SpeechRecognizer.createSpeechRecognizer(context).also {
+                                        speechRecognizer = it
+                                    }
+                                    var insertedFinal = false
+                                    var lastPartialText = ""
+                                    var readyForSpeech = false
+                                    activeSpeechSettled = false
+                                    activeSpeechPartial = ""
+                                    recognizer.setRecognitionListener(object : RecognitionListener {
+                                        override fun onReadyForSpeech(params: Bundle?) {
+                                            readyForSpeech = true
+                                        }
+                                        override fun onBeginningOfSpeech() {}
+                                        override fun onRmsChanged(rmsdB: Float) {}
+                                        override fun onBufferReceived(buffer: ByteArray?) {}
+                                        override fun onEndOfSpeech() {}
+                                        override fun onError(error: Int) {
+                                            Log.w("JetskiWebViewHost", "SpeechRecognizer error: $error (ready=$readyForSpeech, retried=$retried)")
+                                            if (!readyForSpeech && !retried && (error == 11 || error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY)) {
+                                                mainHandler.postDelayed({ launchRecognizer(retried = true, forceRecreate = true) }, 160)
+                                                return
+                                            }
+                                            activeSpeechSettled = true
+                                            speechTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                                            if (!insertedFinal && lastPartialText.isNotBlank()) {
+                                                insertedFinal = true
+                                                val fallbackText = lastPartialText
+                                                activeSpeechPartial = ""
+                                                this@apply.evaluateJavascript("window.__insertRecognizedSpeech?.(${JSONObject.quote(fallbackText)});", null)
+                                            } else if (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                                                this@apply.evaluateJavascript("window.__agyResetMicVisual?.();", null)
+                                                runCatching { speechIntentLauncher.launch(recognizerIntent) }
+                                            } else {
+                                                this@apply.evaluateJavascript("window.__agyResetMicVisual?.();", null)
+                                            }
+                                        }
+                                        override fun onResults(results: Bundle?) {
+                                            activeSpeechSettled = true
+                                            speechTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                                            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                            val text = matches?.firstOrNull()?.takeIf { it.isNotBlank() } ?: lastPartialText
+                                            if (text.isNotBlank()) {
+                                                insertedFinal = true
+                                                activeSpeechPartial = ""
+                                                this@apply.evaluateJavascript("window.__insertRecognizedSpeech?.(${JSONObject.quote(text)});", null)
+                                            } else {
+                                                this@apply.evaluateJavascript("window.__agyResetMicVisual?.();", null)
+                                            }
+                                        }
+                                        override fun onPartialResults(partialResults: Bundle?) {
+                                            val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                            val text = matches?.firstOrNull()
+                                            if (!text.isNullOrBlank() && !insertedFinal) {
+                                                lastPartialText = text
+                                                activeSpeechPartial = text
+                                                Log.d("JetskiWebViewHost", "Speech partial result: $text")
+                                            }
+                                        }
+                                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                                    })
+                                    try {
+                                        recognizer.startListening(recognizerIntent)
+                                    } catch (e: Exception) {
                                         activeSpeechSettled = true
-                                        speechTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-                                        if (!insertedFinal && lastPartialText.isNotBlank()) {
-                                            insertedFinal = true
-                                            val fallbackText = lastPartialText
-                                            activeSpeechPartial = ""
-                                            this@apply.evaluateJavascript("window.__insertRecognizedSpeech?.(${JSONObject.quote(fallbackText)});", null)
-                                        } else if (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                                            this@apply.evaluateJavascript("window.__agyResetMicVisual?.();", null)
-                                            runCatching { speechIntentLauncher.launch(recognizerIntent) }
-                                        } else {
-                                            this@apply.evaluateJavascript("window.__agyResetMicVisual?.();", null)
-                                        }
+                                        Log.e("JetskiWebViewHost", "Failed to start speech recognition: ${e.message}", e)
+                                        this@apply.evaluateJavascript("window.__agyResetMicVisual?.();", null)
                                     }
-                                    override fun onResults(results: Bundle?) {
-                                        activeSpeechSettled = true
-                                        speechTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-                                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                                        val text = matches?.firstOrNull()?.takeIf { it.isNotBlank() } ?: lastPartialText
-                                        if (text.isNotBlank()) {
-                                            insertedFinal = true
-                                            activeSpeechPartial = ""
-                                            this@apply.evaluateJavascript("window.__insertRecognizedSpeech?.(${JSONObject.quote(text)});", null)
-                                        } else {
-                                            this@apply.evaluateJavascript("window.__agyResetMicVisual?.();", null)
-                                        }
-                                    }
-                                    override fun onPartialResults(partialResults: Bundle?) {
-                                        val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                                        val text = matches?.firstOrNull()
-                                        if (!text.isNullOrBlank() && !insertedFinal) {
-                                            lastPartialText = text
-                                            activeSpeechPartial = text
-                                            Log.d("JetskiWebViewHost", "Speech partial result: $text")
-                                        }
-                                    }
-                                    override fun onEvent(eventType: Int, params: Bundle?) {}
-                                })
-                                recognizer.startListening(recognizerIntent)
+                                }
+                                launchRecognizer(false)
                             } catch (e: Exception) {
                                 activeSpeechSettled = true
                                 Log.e("JetskiWebViewHost", "Failed to start speech recognition: ${e.message}", e)
@@ -911,6 +989,13 @@ fun JetskiWebViewHost(
                             }
                             speechTimeoutRunnable = fallback
                             mainHandler.postDelayed(fallback, 500L)
+                        }
+                    }
+
+                    @JavascriptInterface
+                    fun requestGitLogin(reason: String) {
+                        mainHandler.post {
+                            onRequestGitLogin?.invoke(reason.ifBlank { "Git command in PRoot" })
                         }
                     }
                 },
@@ -1081,6 +1166,9 @@ fun JetskiWebViewHost(
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 isPageLoading = true
+                if (!url.isNullOrBlank() && !url.startsWith("about:")) {
+                    contentMounted = false
+                }
                 loadErrorDescription = null
                 canNavigateBack = view?.canGoBack() == true
             }
@@ -1089,10 +1177,16 @@ fun JetskiWebViewHost(
                 super.onPageFinished(view, url)
                 isPageLoading = false
                 canNavigateBack = view?.canGoBack() == true
+                if (url.isNullOrBlank() || url.startsWith("about:") || url.startsWith("data:")) {
+                    return
+                }
                 view?.evaluateJavascript(
-                    "(function(){ return Boolean(window.__JETSKI_DECORATOR_ACTIVE__); })();"
+                    "(function(){ return [Boolean(window.__JETSKI_DECORATOR_ACTIVE__), (document.getElementById('root')?.childElementCount || 0) > 0]; })();"
                 ) { result ->
-                    decoratorActive = (result == "true")
+                    decoratorActive = result?.contains("true") == true
+                    if (result?.contains("true") == true) {
+                        contentMounted = true
+                    }
                 }
             }
 
@@ -1121,6 +1215,9 @@ fun JetskiWebViewHost(
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                if (consoleMessage != null && consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    Log.w("JetskiJS", "${consoleMessage.message()} (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()})")
+                }
                 return super.onConsoleMessage(consoleMessage)
             }
 
@@ -1184,7 +1281,8 @@ fun JetskiWebViewHost(
         }
 
         if (isHubReady) {
-            webView.loadUrl(targetUrl)
+            isPageLoading = true
+            webView.post { webView.loadUrl(targetUrl) }
         } else {
             webView.loadDataWithBaseURL(null, waitingHtml, "text/html", "utf-8", null)
         }
@@ -1243,11 +1341,15 @@ fun JetskiWebViewHost(
 
     val activity = context as? android.app.Activity
     BackHandler(enabled = true) {
-        if (webView.canGoBack()) {
-            webView.goBack()
-            canNavigateBack = webView.canGoBack()
-        } else {
-            activity?.moveTaskToBack(true)
+        if (showWebPreview) {
+            onCloseWebPreview?.invoke()
+            return@BackHandler
+        }
+        webView.evaluateJavascript("window.__agyHandleAndroidBack ? window.__agyHandleAndroidBack() : 'none'") { result ->
+            val handled = result?.contains("handled") == true
+            if (!handled) {
+                activity?.moveTaskToBack(true)
+            }
         }
     }
 
@@ -1319,26 +1421,82 @@ fun JetskiWebViewHost(
     val hostBackgroundColor = if (isDarkTheme) Color(0xFF000000) else Color(0xFFFFFFFF)
     val density = LocalDensity.current
     val imeInsets = WindowInsets.ime
-    val imeTargetInsets = WindowInsets.imeAnimationTarget
     val navInsets = WindowInsets.navigationBars
+    val navBottomPx = navInsets.getBottom(density)
+    val imeBottomPx = imeInsets.getBottom(density)
+    val imeOnlyBottomDp = with(density) { (imeBottomPx - navBottomPx).coerceAtLeast(0).toDp() }
+    val activeWebNavBottomDp = with(density) {
+        navBottomPx / density.density
+    }
+
+    val activeStatusTopDp = with(density) {
+        WindowInsets.statusBars.getTop(density) / density.density
+    }
+
+    androidx.compose.runtime.LaunchedEffect(activeWebNavBottomDp, activeStatusTopDp, isGitLinked, webView, isPageLoading) {
+        webView.evaluateJavascript(
+            "window.__agySetNavInsetDp?.($activeWebNavBottomDp); window.__agySetStatusInsetDp?.($activeStatusTopDp); window.__agyIsGitLinked = $isGitLinked;",
+            null
+        )
+    }
+
+    if (showWebPreview && currentOrientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
+        Row(
+            modifier = modifier
+                .fillMaxSize()
+                .background(hostBackgroundColor)
+                .padding(bottom = imeOnlyBottomDp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .background(if (layoutEmulation == "Foldable") Color(0xFF0A0A0A) else hostBackgroundColor),
+                contentAlignment = Alignment.Center
+            ) {
+                AndroidView(
+                    factory = {
+                        webView.apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .fillMaxHeight()
+                    .background(Color(0xFF2B2B33))
+            )
+            dev.agentic.feature.browser.WebPreviewPane(
+                initialUrl = webPreviewUrl,
+                forwardedPorts = forwardedPorts,
+                onAddPort = onAddForwardedPort,
+                onClose = onCloseWebPreview,
+                showCaptureAction = false,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+            )
+        }
+        return
+    }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(hostBackgroundColor)
-            .windowInsetsPadding(imeTargetInsets.union(navInsets))
+            .padding(bottom = imeOnlyBottomDp)
     ) {
         // Main WebView + Loading / Error Overlay
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .weight(1f)
-                .graphicsLayer {
-                    val navPx = navInsets.getBottom(density)
-                    val curImePx = (imeInsets.getBottom(density) - navPx).coerceAtLeast(0)
-                    val tgtImePx = (imeTargetInsets.getBottom(density) - navPx).coerceAtLeast(0)
-                    translationY = (tgtImePx - curImePx).toFloat()
-                }
                 .background(if (layoutEmulation == "Foldable") Color(0xFF0A0A0A) else hostBackgroundColor),
             contentAlignment = Alignment.Center
         ) {
@@ -1403,17 +1561,42 @@ fun JetskiWebViewHost(
                 }
             }
 
-            if (!isHubReady) {
-                val googleSans = remember {
-                    val tf = runCatching {
-                        val file = java.io.File("/product/fonts/GoogleSans-Regular.ttf")
-                        if (file.exists() && file.canRead()) android.graphics.Typeface.createFromFile(file)
-                        else android.graphics.Typeface.create("google-sans", android.graphics.Typeface.NORMAL)
-                    }.getOrNull()
-                    if (tf != null) androidx.compose.ui.text.font.FontFamily(tf) else androidx.compose.ui.text.font.FontFamily.SansSerif
+            androidx.compose.runtime.LaunchedEffect(isHubReady, contentMounted, targetUrl) {
+                if (isHubReady && !contentMounted) {
+                    for (step in 1..40) {
+                        kotlinx.coroutines.delay(600)
+                        if (contentMounted) break
+                        webViewRef?.evaluateJavascript(
+                            "(function(){ var r=document.getElementById('root'); return location.href + '|' + (r ? r.childElementCount : -1); })();"
+                        ) { raw ->
+                            val value = raw?.trim('"').orEmpty()
+                            val href = value.substringBefore('|')
+                            val count = value.substringAfter('|', "-1").toIntOrNull() ?: -1
+                            if (count > 0) {
+                                contentMounted = true
+                            } else if ((href.isBlank() || href.startsWith("about:")) && step >= 2) {
+                                webViewRef?.onResume()
+                                webViewRef?.resumeTimers()
+                                webViewRef?.loadUrl(targetUrl)
+                            }
+                        }
+                    }
+                    if (!contentMounted) {
+                        contentMounted = true
+                    }
                 }
+            }
 
-                val (displayPercent, statusMessage, subMessage) = when (val s = currentBackendState) {
+            if (!isHubReady || isPageLoading || !contentMounted) {
+                val googleSans = rememberGoogleSansFamilies()
+
+                val (displayPercent, statusMessage, subMessage) = if (isHubReady) {
+                    if (isPageLoading) {
+                        Triple(97, "Loading Antigravity UI...", "Parsing workspace web bundle...")
+                    } else {
+                        Triple(99, "Preparing interface...", "Mounting Antigravity components...")
+                    }
+                } else when (val s = currentBackendState) {
                     is LocalBackendLifecycleManager.LocalBackendState.Provisioning -> {
                         val p = s.percent.coerceIn(1, 99)
                         val msg = if (s.message.isNotBlank()) s.message else "Preparing workspace..."
@@ -1455,19 +1638,19 @@ fun JetskiWebViewHost(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0xFF000000)),
-                    contentAlignment = Alignment.Center
+                        .background(Color(0xFF000000))
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(horizontal = 32.dp)
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 32.dp)
                     ) {
                         Text(
                             text = "ANTIGRAVITY",
                             style = androidx.compose.material3.MaterialTheme.typography.headlineMedium.copy(
-                                fontFamily = googleSans,
-                                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
-                                letterSpacing = androidx.compose.ui.unit.TextUnit(4f, androidx.compose.ui.unit.TextUnitType.Sp)
+                                fontFamily = googleSans.bold,
+                                letterSpacing = androidx.compose.ui.unit.TextUnit(4.5f, androidx.compose.ui.unit.TextUnitType.Sp)
                             ),
                             color = Color.White
                         )
@@ -1475,8 +1658,7 @@ fun JetskiWebViewHost(
                         Text(
                             text = "Loading...",
                             style = androidx.compose.material3.MaterialTheme.typography.titleMedium.copy(
-                                fontFamily = googleSans,
-                                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold
+                                fontFamily = googleSans.medium
                             ),
                             color = Color(0xFFE2E8F0)
                         )
@@ -1494,8 +1676,7 @@ fun JetskiWebViewHost(
                         Text(
                             text = "$displayPercent% • Estimated wait: ~$estSec sec",
                             style = androidx.compose.material3.MaterialTheme.typography.labelMedium.copy(
-                                fontFamily = googleSans,
-                                fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
+                                fontFamily = googleSans.medium
                             ),
                             color = Color(0xFF9AA0A6)
                         )
@@ -1503,7 +1684,7 @@ fun JetskiWebViewHost(
                         Text(
                             text = statusMessage,
                             style = androidx.compose.material3.MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = googleSans
+                                fontFamily = googleSans.regular
                             ),
                             color = Color(0xFFBDC1C6),
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center
@@ -1513,19 +1694,22 @@ fun JetskiWebViewHost(
                             Text(
                                 text = subMessage,
                                 style = androidx.compose.material3.MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = googleSans
+                                    fontFamily = googleSans.regular
                                 ),
                                 color = Color(0xFF70757A),
                                 textAlign = androidx.compose.ui.text.style.TextAlign.Center
                             )
                         }
                     }
+
+                    CyclingLoadingTip(
+                        fontFamily = googleSans.regular,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .windowInsetsPadding(WindowInsets.navigationBars)
+                            .padding(bottom = 28.dp)
+                    )
                 }
-            } else if (isPageLoading) {
-                CircularProgressIndicator(
-                    color = Color(0xFF007ACC),
-                    modifier = Modifier.align(Alignment.Center)
-                )
             }
 
             val errorMsg = loadErrorDescription ?: diagnostics.lastError
@@ -1581,6 +1765,24 @@ fun JetskiWebViewHost(
                     }
                 }
             }
+        }
+        if (showWebPreview) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Color(0xFF2B2B33))
+            )
+            dev.agentic.feature.browser.WebPreviewPane(
+                initialUrl = webPreviewUrl,
+                forwardedPorts = forwardedPorts,
+                onAddPort = onAddForwardedPort,
+                onClose = onCloseWebPreview,
+                showCaptureAction = false,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(0.9f)
+            )
         }
     }
 }

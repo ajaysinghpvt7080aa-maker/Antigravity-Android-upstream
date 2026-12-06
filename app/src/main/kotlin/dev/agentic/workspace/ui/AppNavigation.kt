@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
@@ -320,6 +321,7 @@ fun AppNavigationScaffold(
             modeManager = modeManager,
             backendLifecycleManager = backendLifecycleManager,
             rpcHandler = rpcHandler,
+            secretStorage = secretStorage,
             onSetupComplete = { setupCompleted = true },
             onSkipToFallback = { setupSkipped = true }
         )
@@ -339,6 +341,85 @@ fun AppNavigationScaffold(
     ) {
         var codeSyntaxTheme by androidx.compose.runtime.remember { mutableStateOf(hostPrefs.getString("code_syntax_theme", "Default") ?: "Default") }
         var layoutEmulation by androidx.compose.runtime.remember { mutableStateOf(hostPrefs.getString("layout_emulation", "Auto") ?: "Auto") }
+        var showWebPreview by androidx.compose.runtime.remember { mutableStateOf(false) }
+        var webPreviewUrl by androidx.compose.runtime.remember { mutableStateOf("http://127.0.0.1:3000") }
+        var forwardedPorts by androidx.compose.runtime.remember {
+            val saved = hostPrefs.getString("forwarded_ports", null)
+                ?.split(",")
+                ?.mapNotNull { it.trim().toIntOrNull() }
+                ?.filter { it in 1..65535 }
+                ?.distinct()
+                ?.takeIf { it.isNotEmpty() }
+            mutableStateOf(saved ?: dev.agentic.feature.browser.DEFAULT_FORWARDED_PORTS)
+        }
+        fun persistPorts(next: List<Int>) {
+            forwardedPorts = next
+            hostPrefs.edit().putString("forwarded_ports", next.joinToString(",")).apply()
+        }
+        var safSyncTreeUri by androidx.compose.runtime.remember { mutableStateOf(hostPrefs.getString("saf_sync_tree_uri", null)) }
+        var safSyncStatusText by androidx.compose.runtime.remember { mutableStateOf<String?>(null) }
+        val workspaceRootDir = androidx.compose.runtime.remember(context) { File(context.filesDir, "workspace") }
+        val safTreePickerLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+            contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()
+        ) { uri ->
+            if (uri != null) {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    )
+                }
+                safSyncTreeUri = uri.toString()
+                hostPrefs.edit().putString("saf_sync_tree_uri", uri.toString()).apply()
+                safSyncStatusText = "Folder linked"
+            }
+        }
+        val agprojExportLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+            contract = androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/zip")
+        ) { uri ->
+            if (uri != null) {
+                coroutineScope.launch(Dispatchers.IO) {
+                    val tmpZip = File(context.cacheDir, "export_${System.currentTimeMillis()}.agproj")
+                    val res = runCatching {
+                        val stats = dev.agentic.core.network.hub.GitWorkspaceManager.exportWorkspaceArchive(workspaceRootDir, tmpZip)
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            tmpZip.inputStream().use { it.copyTo(out) }
+                        }
+                        stats
+                    }
+                    tmpZip.delete()
+                    withContext(Dispatchers.Main) {
+                        safSyncStatusText = res.fold(
+                            onSuccess = { "Exported ${it.fileCount} files (${it.totalBytes / 1024} KB)" },
+                            onFailure = { "Export failed: ${it.message}" }
+                        )
+                    }
+                }
+            }
+        }
+        val agprojImportLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+            contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+        ) { uri ->
+            if (uri != null) {
+                coroutineScope.launch(Dispatchers.IO) {
+                    val tmpZip = File(context.cacheDir, "import_${System.currentTimeMillis()}.agproj")
+                    val res = runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            tmpZip.outputStream().use { input.copyTo(it) }
+                        }
+                        dev.agentic.core.network.hub.GitWorkspaceManager.importWorkspaceArchive(tmpZip, workspaceRootDir)
+                    }
+                    tmpZip.delete()
+                    withContext(Dispatchers.Main) {
+                        safSyncStatusText = res.fold(
+                            onSuccess = { "Imported ${it.fileCount} files into workspace/" },
+                            onFailure = { "Import failed: ${it.message}" }
+                        )
+                    }
+                }
+            }
+        }
         val act = context as? android.app.Activity
         androidx.compose.runtime.LaunchedEffect(layoutEmulation) {
             act?.requestedOrientation = when (layoutEmulation) {
@@ -347,6 +428,15 @@ fun AppNavigationScaffold(
                 else -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
         }
+        var isGitAccountLinked by androidx.compose.runtime.remember(showHostSettingsDialog) {
+            mutableStateOf(
+                !secretStorage.getGitPat().isNullOrBlank() ||
+                    !secretStorage.getSshPrivateKey().isNullOrBlank()
+            )
+        }
+        var showPostUpdateGitSignInDialog by androidx.compose.runtime.remember { mutableStateOf(false) }
+        var requestedGitLoginReason by androidx.compose.runtime.remember { mutableStateOf<String?>(null) }
+
         Box(modifier = Modifier.fillMaxSize()) {
             JetskiWebViewHost(
                 requestInterceptor = requestInterceptor,
@@ -360,6 +450,25 @@ fun AppNavigationScaffold(
                 codeSyntaxTheme = codeSyntaxTheme,
                 layoutEmulation = layoutEmulation,
                 reloadSignal = bundleReloadSignal,
+                showWebPreview = showWebPreview,
+                webPreviewUrl = webPreviewUrl,
+                forwardedPorts = forwardedPorts,
+                isGitLinked = isGitAccountLinked,
+                onRequestGitLogin = { reason ->
+                    if (!isGitAccountLinked && !showPostUpdateGitSignInDialog) {
+                        requestedGitLoginReason = reason
+                    }
+                },
+                onAddForwardedPort = { port ->
+                    if (port !in forwardedPorts) persistPorts(forwardedPorts + port)
+                },
+                onOpenWebPreview = { url ->
+                    webPreviewUrl = url
+                    showWebPreview = true
+                },
+                onCloseWebPreview = {
+                    showWebPreview = false
+                },
                 onOpenHostControls = {
                     showHostSettingsDialog = true
                 },
@@ -447,6 +556,191 @@ fun AppNavigationScaffold(
                         }
                     }
                 }
+            }
+
+            var permStatus by androidx.compose.runtime.remember {
+                mutableStateOf(dev.agentic.core.designsystem.AppPermissionsHelper.getStatus(context))
+            }
+            var permsPromptDismissed by androidx.compose.runtime.remember {
+                mutableStateOf(hostPrefs.getBoolean("perms_prompt_dismissed_v130", false))
+            }
+
+            val postUpdatePermsLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestMultiplePermissions()
+            ) {
+                val updated = dev.agentic.core.designsystem.AppPermissionsHelper.getStatus(context)
+                permStatus = updated
+                if (!updated.hasAllFilesAccess) {
+                    dev.agentic.core.designsystem.AppPermissionsHelper.launchAllFilesAccessSettings(context)
+                }
+            }
+
+            val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+            androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+                val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                    if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                        permStatus = dev.agentic.core.designsystem.AppPermissionsHelper.getStatus(context)
+                        isGitAccountLinked = !secretStorage.getGitPat().isNullOrBlank() ||
+                            !secretStorage.getSshPrivateKey().isNullOrBlank()
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(obs)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+            }
+
+            val showPermsPopup = !showHostSettingsDialog &&
+                !isUpdatingBackend &&
+                !(isUpdateRequired && !updateBannerDismissed) &&
+                !permStatus.allGranted &&
+                !permsPromptDismissed
+
+            if (showPermsPopup) {
+                Dialog(onDismissRequest = {
+                    permsPromptDismissed = true
+                    hostPrefs.edit().putBoolean("perms_prompt_dismissed_v130", true).apply()
+                }) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xFF191919),
+                        border = BorderStroke(1.dp, Color(0xFF4285F4).copy(alpha = 0.6f))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Needed Permissions",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White
+                            )
+                            Text(
+                                text = "Turn on all needed permissions so Antigravity on Mobile can run smoothly?",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color(0xFFCCCCCC)
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        permsPromptDismissed = true
+                                        hostPrefs.edit().putBoolean("perms_prompt_dismissed_v130", true).apply()
+                                    },
+                                    border = BorderStroke(1.dp, Color(0xFF333333)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Close", color = Color(0xFFCCCCCC))
+                                }
+                                Button(
+                                    onClick = {
+                                        val missing = dev.agentic.core.designsystem.AppPermissionsHelper.missingRuntimePermissions(context)
+                                        if (missing.isNotEmpty()) {
+                                            postUpdatePermsLauncher.launch(missing)
+                                        } else if (!permStatus.hasAllFilesAccess) {
+                                            dev.agentic.core.designsystem.AppPermissionsHelper.launchAllFilesAccessSettings(context)
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF4285F4),
+                                        contentColor = Color.White
+                                    ),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Turn on permissions")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val activeGitPromptReason = requestedGitLoginReason
+            if (activeGitPromptReason != null &&
+                !showHostSettingsDialog &&
+                !isUpdatingBackend &&
+                !showPermsPopup &&
+                !showPostUpdateGitSignInDialog &&
+                !isGitAccountLinked
+            ) {
+                Dialog(onDismissRequest = { requestedGitLoginReason = null }) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xFF191919),
+                        border = BorderStroke(1.dp, Color(0xFF4285F4).copy(alpha = 0.6f))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Git Login Required",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White
+                            )
+                            Text(
+                                text = "$activeGitPromptReason needs your Git credentials in PRoot so authentication works automatically.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color(0xFFCCCCCC)
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { requestedGitLoginReason = null },
+                                    border = BorderStroke(1.dp, Color(0xFF333333)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Not Now", color = Color(0xFFCCCCCC))
+                                }
+                                Button(
+                                    onClick = {
+                                        requestedGitLoginReason = null
+                                        showPostUpdateGitSignInDialog = true
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF4285F4),
+                                        contentColor = Color.White
+                                    ),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Log in to Git")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (showPostUpdateGitSignInDialog) {
+                dev.agentic.core.designsystem.GitAccountSignInDialog(
+                    onDismiss = { showPostUpdateGitSignInDialog = false },
+                    onSignedIn = { acct ->
+                        secretStorage.saveGitPat(acct.pat)
+                        secretStorage.saveGitUserIdentity(acct.userName, acct.userEmail)
+                        isGitAccountLinked = true
+                        requestedGitLoginReason = null
+                        showPostUpdateGitSignInDialog = false
+                        coroutineScope.launch(Dispatchers.IO) {
+                            provisioningManager?.let { pm ->
+                                if (pm.isProvisioned()) {
+                                    dev.agentic.core.network.hub.GitWorkspaceManager.materializeGitCredentials(
+                                        rootfsDir = pm.rootfsDir,
+                                        pat = secretStorage.getGitPat(),
+                                        sshPrivateKey = secretStorage.getSshPrivateKey(),
+                                        gitUserName = secretStorage.getGitUserName(),
+                                        gitUserEmail = secretStorage.getGitUserEmail()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                )
             }
 
             if (showHostSettingsDialog) {
@@ -558,9 +852,26 @@ fun AppNavigationScaffold(
                             },
                             onBackendModeChange = { mode ->
                                 rpcHandler?.setBackendMode(mode)
-                                if (mode == BackendMode.STANDALONE_IN_APP_BACKEND && backendLifecycleManager?.isRunning() != true) {
-                                    coroutineScope.launch {
-                                        backendLifecycleManager?.startBackend()
+                                when (mode) {
+                                    BackendMode.STANDALONE_IN_APP_BACKEND -> {
+                                        coroutineScope.launch {
+                                            if (backendLifecycleManager?.isRunning() != true) {
+                                                backendLifecycleManager?.startBackend()
+                                            } else {
+                                                backendLifecycleManager.refreshHubStatus()
+                                            }
+                                            syncManager?.syncAll()
+                                        }
+                                        bundleReloadSignal++
+                                    }
+                                    BackendMode.LOCAL_GEMINI_FALLBACK -> {
+                                        bundleReloadSignal++
+                                    }
+                                    BackendMode.ORIGINAL_DESKTOP_HUB -> {
+                                        if (hubConnectionState is HubConnectionState.Connected) {
+                                            coroutineScope.launch { syncManager?.syncAll() }
+                                            bundleReloadSignal++
+                                        }
                                     }
                                 }
                             },
@@ -601,9 +912,72 @@ fun AppNavigationScaffold(
                                     android.util.Log.e("AppNavigation", "Failed to launch browser: ${e.message}")
                                 }
                             },
+                            initialHubHost = hostPrefs.getString("desktop_hub_host", "10.0.2.2") ?: "10.0.2.2",
+                            initialHubPort = hostPrefs.getInt("desktop_hub_port", 57734).toString(),
+                            initialHubUseTls = hostPrefs.getBoolean("desktop_hub_tls", false),
+                            forwardedPorts = forwardedPorts,
+                            onAddForwardedPort = { port ->
+                                if (port !in forwardedPorts) persistPorts(forwardedPorts + port)
+                            },
+                            onRemoveForwardedPort = { port ->
+                                persistPorts(forwardedPorts.filterNot { it == port })
+                            },
+                            onOpenWebPreview = { url ->
+                                webPreviewUrl = url
+                                showWebPreview = true
+                            },
+                            onSyncGitCredentialsToRootfs = {
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    provisioningManager?.let { pm ->
+                                        if (pm.isProvisioned()) {
+                                            dev.agentic.core.network.hub.GitWorkspaceManager.materializeGitCredentials(
+                                                rootfsDir = pm.rootfsDir,
+                                                pat = secretStorage.getGitPat(),
+                                                sshPrivateKey = secretStorage.getSshPrivateKey(),
+                                                gitUserName = secretStorage.getGitUserName(),
+                                                gitUserEmail = secretStorage.getGitUserEmail()
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            safSyncTreeUri = safSyncTreeUri,
+                            safSyncStatusText = safSyncStatusText,
+                            onPickSafSyncFolder = { safTreePickerLauncher.launch(null) },
+                            onRunSafSync = {
+                                val treeStr = safSyncTreeUri
+                                if (!treeStr.isNullOrBlank()) {
+                                    coroutineScope.launch(Dispatchers.IO) {
+                                        val res = runCatching {
+                                            dev.agentic.core.network.hub.WorkspaceSafSyncManager.syncBidirectional(
+                                                context = context,
+                                                localWorkspaceDir = workspaceRootDir,
+                                                treeUri = android.net.Uri.parse(treeStr)
+                                            )
+                                        }
+                                        withContext(Dispatchers.Main) {
+                                            safSyncStatusText = res.fold(
+                                                onSuccess = { "Synced: ${it.pushedFiles} pushed, ${it.pulledFiles} pulled, ${it.skippedFiles} unchanged" },
+                                                onFailure = { "SAF sync failed: ${it.message}" }
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            onExportAgproj = { agprojExportLauncher.launch("antigravity-workspace.agproj") },
+                            onImportAgproj = { agprojImportLauncher.launch(arrayOf("*/*")) },
                             onConnectDesktopHub = { config ->
+                                hostPrefs.edit()
+                                    .putString("desktop_hub_host", config.host)
+                                    .putInt("desktop_hub_port", config.port)
+                                    .putBoolean("desktop_hub_tls", config.useTls)
+                                    .apply()
                                 coroutineScope.launch {
-                                    hubConnectionManager?.connect(config)
+                                    val res = hubConnectionManager?.connect(config)
+                                    if (res?.isSuccess == true) {
+                                        syncManager?.syncAll()
+                                        bundleReloadSignal++
+                                    }
                                 }
                             },
                             onDisconnectDesktopHub = {
@@ -879,9 +1253,20 @@ fun AppNavigationScaffold(
                             android.util.Log.e("AppNavigation", "Failed to launch browser: ${e.message}")
                         }
                     },
+                            initialHubHost = hostPrefs.getString("desktop_hub_host", "10.0.2.2") ?: "10.0.2.2",
+                            initialHubPort = hostPrefs.getInt("desktop_hub_port", 57734).toString(),
+                            initialHubUseTls = hostPrefs.getBoolean("desktop_hub_tls", false),
                     onConnectDesktopHub = { config ->
+                        hostPrefs.edit()
+                            .putString("desktop_hub_host", config.host)
+                            .putInt("desktop_hub_port", config.port)
+                            .putBoolean("desktop_hub_tls", config.useTls)
+                            .apply()
                         coroutineScope.launch {
-                            hubConnectionManager?.connect(config)
+                            val res = hubConnectionManager?.connect(config)
+                            if (res?.isSuccess == true) {
+                                syncManager?.syncAll()
+                            }
                         }
                     },
                     onDisconnectDesktopHub = {
@@ -913,23 +1298,21 @@ fun SettingThingsUpLoadingScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF000000)),
-        contentAlignment = Alignment.Center
+            .background(Color(0xFF000000))
     ) {
-        val googleSans = androidx.compose.runtime.remember {
-            val tf = runCatching {
-                val file = java.io.File("/product/fonts/GoogleSans-Regular.ttf")
-                if (file.exists() && file.canRead()) android.graphics.Typeface.createFromFile(file)
-                else android.graphics.Typeface.create("google-sans", android.graphics.Typeface.NORMAL)
-            }.getOrNull()
-            if (tf != null) androidx.compose.ui.text.font.FontFamily(tf) else androidx.compose.ui.text.font.FontFamily.SansSerif
-        }
+        val googleSans = rememberGoogleSansFamilies()
 
         val percent = when (state) {
             is LocalBackendLifecycleManager.LocalBackendState.Provisioning -> state.percent.coerceIn(0, 100)
             is LocalBackendLifecycleManager.LocalBackendState.Starting -> 90
             else -> 100
         }
+
+        val animatedProgress by androidx.compose.animation.core.animateFloatAsState(
+            targetValue = percent / 100f,
+            animationSpec = androidx.compose.animation.core.tween(durationMillis = 400),
+            label = "startupProgress"
+        )
 
         val estimatedWaitSec = when {
             percent < 30 -> 15
@@ -940,7 +1323,8 @@ fun SettingThingsUpLoadingScreen(
 
         val stageMessage = when (state) {
             is LocalBackendLifecycleManager.LocalBackendState.Provisioning -> {
-                if (state.stage.isNotBlank()) "Preparing workspace • ${state.stage}" else "Preparing workspace..."
+                val msg = state.message.takeIf { it.isNotBlank() } ?: "Preparing workspace..."
+                if (state.stage.isNotBlank()) "$msg • ${state.stage}" else msg
             }
             is LocalBackendLifecycleManager.LocalBackendState.Starting -> "Starting engine..."
             else -> "Finalizing..."
@@ -949,14 +1333,15 @@ fun SettingThingsUpLoadingScreen(
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(horizontal = 32.dp)
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 32.dp)
         ) {
             Text(
                 text = "ANTIGRAVITY",
                 style = MaterialTheme.typography.headlineMedium.copy(
-                    fontFamily = googleSans,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 4.sp
+                    fontFamily = googleSans.bold,
+                    letterSpacing = 4.5.sp
                 ),
                 color = Color.White
             )
@@ -964,14 +1349,13 @@ fun SettingThingsUpLoadingScreen(
             Text(
                 text = "Loading...",
                 style = MaterialTheme.typography.titleMedium.copy(
-                    fontFamily = googleSans,
-                    fontWeight = FontWeight.SemiBold
+                    fontFamily = googleSans.medium
                 ),
                 color = Color(0xFFE2E8F0)
             )
             Spacer(modifier = Modifier.height(16.dp))
             LinearProgressIndicator(
-                progress = { percent / 100f },
+                progress = { animatedProgress },
                 modifier = Modifier
                     .fillMaxWidth(0.75f)
                     .height(6.dp)
@@ -983,8 +1367,7 @@ fun SettingThingsUpLoadingScreen(
             Text(
                 text = "$percent% • Estimated wait: ~$estimatedWaitSec sec",
                 style = MaterialTheme.typography.labelMedium.copy(
-                    fontFamily = googleSans,
-                    fontWeight = FontWeight.Medium
+                    fontFamily = googleSans.medium
                 ),
                 color = Color(0xFF9AA0A6)
             )
@@ -992,12 +1375,20 @@ fun SettingThingsUpLoadingScreen(
             Text(
                 text = stageMessage,
                 style = MaterialTheme.typography.bodySmall.copy(
-                    fontFamily = googleSans
+                    fontFamily = googleSans.regular
                 ),
                 color = Color(0xFF70757A),
                 textAlign = TextAlign.Center
             )
         }
+
+        CyclingLoadingTip(
+            fontFamily = googleSans.regular,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(bottom = 28.dp)
+        )
     }
 }
 

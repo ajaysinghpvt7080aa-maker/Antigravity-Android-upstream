@@ -1,8 +1,10 @@
 package dev.agentic.feature.settings
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,11 +23,14 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Launch
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Key
@@ -33,16 +38,22 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -124,7 +135,7 @@ fun SettingsScreen(
     onTestShareSheet: (() -> Unit)? = null,
     onToggleKeepAliveService: (() -> Unit)? = null,
     installedBackendVersion: String? = null,
-    targetUpstreamVersion: String = "2.36.0",
+    targetUpstreamVersion: String = "2.38.0",
     isUpdateRequired: Boolean = false,
     isUpdatingBackend: Boolean = false,
     updateProgressPercent: Int = 0,
@@ -134,6 +145,20 @@ fun SettingsScreen(
     emulateLegacyVersion: Boolean = false,
     onEmulateLegacyVersionChange: ((Boolean) -> Unit)? = null,
     onDowngradeToLegacyClick: (() -> Unit)? = null,
+    initialHubHost: String = "10.0.2.2",
+    initialHubPort: String = "57734",
+    initialHubUseTls: Boolean = false,
+    forwardedPorts: List<Int> = listOf(3000, 5173, 8080, 8000, 4200),
+    onAddForwardedPort: ((Int) -> Unit)? = null,
+    onRemoveForwardedPort: ((Int) -> Unit)? = null,
+    onOpenWebPreview: ((String) -> Unit)? = null,
+    onSyncGitCredentialsToRootfs: (() -> Unit)? = null,
+    safSyncTreeUri: String? = null,
+    safSyncStatusText: String? = null,
+    onPickSafSyncFolder: (() -> Unit)? = null,
+    onRunSafSync: (() -> Unit)? = null,
+    onExportAgproj: (() -> Unit)? = null,
+    onImportAgproj: (() -> Unit)? = null,
     onClose: (() -> Unit)? = null
 ) {
     val scrollState = rememberScrollState()
@@ -147,8 +172,33 @@ fun SettingsScreen(
         if (tf != null) FontFamily(tf) else FontFamily.SansSerif
     }
 
+    var apiKeyInput by remember {
+        mutableStateOf(secretStorage?.getApiKey("gemini") ?: "")
+    }
+    var keyStatusMessage by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var isTestingApiKey by remember { mutableStateOf(false) }
+    var showApiKey by remember { mutableStateOf(false) }
+
+    var hubHost by remember(initialHubHost) { mutableStateOf(initialHubHost) }
+    var hubPort by remember(initialHubPort) { mutableStateOf(initialHubPort) }
+    var hubCsrfToken by remember { mutableStateOf("") }
+    var hubUseTls by remember(initialHubUseTls) { mutableStateOf(initialHubUseTls) }
+    var hubPinnedCert by remember { mutableStateOf("") }
+    var showHubCsrf by remember { mutableStateOf(false) }
+
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val hubDiscovery = remember(context) { DesktopHubDiscovery(context) }
+    val discoveredHubs by hubDiscovery.discoveredHubs.collectAsState()
+
+    androidx.compose.runtime.DisposableEffect(backendMode) {
+        if (backendMode == BackendMode.ORIGINAL_DESKTOP_HUB) {
+            hubDiscovery.startDiscovery()
+        } else {
+            hubDiscovery.stopDiscovery()
+        }
+        onDispose { hubDiscovery.stopDiscovery() }
+    }
 
     val textFieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = AgAccentBlue,
@@ -595,6 +645,348 @@ fun SettingsScreen(
                     }
                 }
 
+                // Card 2: Execution Mode
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = AgCard,
+                    border = BorderStroke(1.dp, AgCardBorder)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Computer,
+                                contentDescription = null,
+                                tint = AgAccentBlue,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Backend Mode",
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontFamily = googleSans,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = Color.White
+                            )
+                        }
+
+                        val modes = listOf(
+                            Triple(BackendMode.STANDALONE_IN_APP_BACKEND, "On-Device Standalone", "Runs directly on Android"),
+                            Triple(BackendMode.ORIGINAL_DESKTOP_HUB, "Desktop Hub", "Relay to desktop over Wi-Fi/LAN or Tailscale"),
+                            Triple(BackendMode.LOCAL_GEMINI_FALLBACK, "Gemini API (BYOK)", "Direct Gemini API key fallback")
+                        )
+
+                        modes.forEach { (mode, title, subtitle) ->
+                            val selected = backendMode == mode
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onBackendModeChange?.invoke(mode) }
+                                    .padding(vertical = 4.dp)
+                            ) {
+                                RadioButton(
+                                    selected = selected,
+                                    onClick = { onBackendModeChange?.invoke(mode) },
+                                    colors = RadioButtonDefaults.colors(
+                                        selectedColor = AgAccentBlue,
+                                        unselectedColor = AgMutedText
+                                    )
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Column {
+                                    Text(
+                                        text = title,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontFamily = googleSans,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                        ),
+                                        color = if (selected) Color.White else AgForeground
+                                    )
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans),
+                                        color = AgMutedText
+                                    )
+                                }
+                            }
+                        }
+
+                        if (backendMode == BackendMode.ORIGINAL_DESKTOP_HUB) {
+                            HorizontalDivider(color = AgCardBorder, thickness = 1.dp)
+                            when (hubConnectionState) {
+                                is HubConnectionState.Connected -> {
+                                    val who = hubConnectionState.status.userEmail
+                                        ?: hubConnectionState.status.userName
+                                        ?: "Authenticated"
+                                    Text(
+                                        text = "Connected to ${hubConnectionState.config.host}:${hubConnectionState.config.port} ($who)",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                        color = AgSuccess
+                                    )
+                                }
+                                is HubConnectionState.Connecting -> {
+                                    Text(
+                                        text = "Connecting to ${hubConnectionState.config.host}:${hubConnectionState.config.port}...",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                        color = AgAccentBlue
+                                    )
+                                }
+                                is HubConnectionState.Error -> {
+                                    Text(
+                                        text = hubConnectionState.message,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                        color = AgError
+                                    )
+                                }
+                                is HubConnectionState.Disconnected -> Unit
+                            }
+
+                            if (discoveredHubs.isNotEmpty()) {
+                                Text(
+                                    text = "Discovered on Wi-Fi (mDNS):",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                    color = AgSuccess
+                                )
+                                discoveredHubs.forEach { hub ->
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = AgMutedSurface,
+                                        border = BorderStroke(1.dp, AgCardBorder),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                hubHost = hub.host
+                                                hubPort = hub.port.toString()
+                                            }
+                                    ) {
+                                        Text(
+                                            text = "${hub.serviceName} (${hub.host}:${hub.port})",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans),
+                                            color = Color.White,
+                                            modifier = Modifier.padding(10.dp)
+                                        )
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    text = "Scanning local network for Desktop Hubs...",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                    color = AgMutedText
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = hubHost,
+                                    onValueChange = { hubHost = it },
+                                    label = { Text("Host / IP") },
+                                    colors = textFieldColors,
+                                    modifier = Modifier.weight(2f),
+                                    singleLine = true
+                                )
+                                OutlinedTextField(
+                                    value = hubPort,
+                                    onValueChange = { hubPort = it },
+                                    label = { Text("Port") },
+                                    colors = textFieldColors,
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Use HTTPS (TLS)",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans),
+                                        color = Color.White
+                                    )
+                                    Text(
+                                        text = "Enable when pairing over TLS (default port 57733)",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                        color = AgMutedText
+                                    )
+                                }
+                                Switch(
+                                    checked = hubUseTls,
+                                    onCheckedChange = { tls ->
+                                        hubUseTls = tls
+                                        if (tls && hubPort == "57734") hubPort = "57733"
+                                        if (!tls && hubPort == "57733") hubPort = "57734"
+                                    },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = AgAccentBlue,
+                                        uncheckedThumbColor = AgMutedText,
+                                        uncheckedTrackColor = AgSecondary
+                                    )
+                                )
+                            }
+                            if (hubUseTls) {
+                                OutlinedTextField(
+                                    value = hubPinnedCert,
+                                    onValueChange = { hubPinnedCert = it },
+                                    label = { Text("Pinned Cert SHA-256 (optional)") },
+                                    colors = textFieldColors,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true
+                                )
+                            }
+                            OutlinedTextField(
+                                value = hubCsrfToken,
+                                onValueChange = { hubCsrfToken = it },
+                                label = { Text("CSRF Token") },
+                                colors = textFieldColors,
+                                visualTransformation = if (showHubCsrf) VisualTransformation.None else PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                trailingIcon = {
+                                    IconButton(onClick = { showHubCsrf = !showHubCsrf }) {
+                                        Icon(
+                                            imageVector = if (showHubCsrf) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                            contentDescription = "Toggle token visibility",
+                                            tint = AgMutedText
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        val portInt = hubPort.trim().toIntOrNull() ?: if (hubUseTls) 57733 else 57734
+                                        onConnectDesktopHub?.invoke(
+                                            DesktopHubConfig(
+                                                host = hubHost.trim(),
+                                                port = portInt,
+                                                csrfToken = hubCsrfToken.trim(),
+                                                useTls = hubUseTls,
+                                                pinnedCertSha256 = hubPinnedCert.trim().takeIf { it.isNotEmpty() }
+                                            )
+                                        )
+                                    },
+                                    enabled = hubCsrfToken.isNotBlank() && hubConnectionState !is HubConnectionState.Connecting,
+                                    colors = ButtonDefaults.buttonColors(containerColor = AgAccentBlue, contentColor = Color.White),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        if (hubConnectionState is HubConnectionState.Connecting) "Pairing..." else "Pair Hub",
+                                        fontFamily = googleSans
+                                    )
+                                }
+                                if (hubConnectionState is HubConnectionState.Connected) {
+                                    OutlinedButton(
+                                        onClick = { onDisconnectDesktopHub?.invoke() },
+                                        border = BorderStroke(1.dp, AgCardBorder),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("Disconnect", fontFamily = googleSans, color = AgForeground)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (backendMode == BackendMode.LOCAL_GEMINI_FALLBACK) {
+                            HorizontalDivider(color = AgCardBorder, thickness = 1.dp)
+                            OutlinedTextField(
+                                value = apiKeyInput,
+                                onValueChange = {
+                                    apiKeyInput = it
+                                    keyStatusMessage = null
+                                },
+                                label = { Text("Gemini API Key") },
+                                placeholder = { Text("AIzaSy...") },
+                                colors = textFieldColors,
+                                visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                trailingIcon = {
+                                    IconButton(onClick = { showApiKey = !showApiKey }) {
+                                        Icon(
+                                            imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                            contentDescription = "Toggle key visibility",
+                                            tint = AgMutedText
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        secretStorage?.saveApiKey("gemini", apiKeyInput.trim())
+                                        keyStatusMessage = "Key saved to Android Keystore" to true
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AgAccentBlue, contentColor = Color.White),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Save", fontFamily = googleSans)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val candidate = apiKeyInput.trim()
+                                        isTestingApiKey = true
+                                        keyStatusMessage = null
+                                        scope.launch {
+                                            val result = dev.agentic.core.network.GeminiModelProvider(
+                                                apiKeyProvider = { candidate }
+                                            ).validateApiKey(candidate)
+                                            isTestingApiKey = false
+                                            keyStatusMessage = result.fold(
+                                                onSuccess = { msg -> msg to true },
+                                                onFailure = { err -> (err.message ?: "Validation failed") to false }
+                                            )
+                                        }
+                                    },
+                                    enabled = !isTestingApiKey && apiKeyInput.isNotBlank(),
+                                    border = BorderStroke(1.dp, AgCardBorder),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text(if (isTestingApiKey) "Testing..." else "Test Key", fontFamily = googleSans, color = AgForeground)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        secretStorage?.clearApiKey("gemini")
+                                        apiKeyInput = ""
+                                        keyStatusMessage = "Key cleared" to true
+                                    },
+                                    border = BorderStroke(1.dp, AgCardBorder),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("Clear", fontFamily = googleSans, color = AgForeground)
+                                }
+                            }
+                            keyStatusMessage?.let { (msg, ok) ->
+                                Text(
+                                    text = msg,
+                                    color = if (ok) AgSuccess else AgError,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 if (onCodeSyntaxThemeChange != null) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -959,10 +1351,731 @@ fun SettingsScreen(
                     }
                 }
 
+                // Web Preview & Local Port Forwarding Card
+                if (onOpenWebPreview != null || onAddForwardedPort != null) {
+                    var newPortText by remember { mutableStateOf("") }
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = AgCard,
+                        border = BorderStroke(1.dp, AgCardBorder)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Split Web Preview & Local Ports",
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontFamily = googleSans,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = Color.White
+                            )
+                            Text(
+                                text = "Tap a forwarded localhost port to preview local dev servers side-by-side.",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans),
+                                color = AgMutedText
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                forwardedPorts.forEach { port ->
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = AgMutedSurface,
+                                        border = BorderStroke(1.dp, AgCardBorder)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)
+                                        ) {
+                                            Text(
+                                                text = ":$port",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                                                color = Color.White,
+                                                modifier = Modifier.clickable {
+                                                    onOpenWebPreview?.invoke("http://127.0.0.1:$port")
+                                                    onClose?.invoke()
+                                                }
+                                            )
+                                            if (onRemoveForwardedPort != null && forwardedPorts.size > 1) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Icon(
+                                                    imageVector = Icons.Default.Close,
+                                                    contentDescription = "Remove port $port",
+                                                    tint = AgMutedText,
+                                                    modifier = Modifier
+                                                        .size(14.dp)
+                                                        .clickable { onRemoveForwardedPort.invoke(port) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (onAddForwardedPort != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = newPortText,
+                                        onValueChange = { if (it.length <= 5 && it.all(Char::isDigit)) newPortText = it },
+                                        label = { Text("Add Port (e.g. 5173)") },
+                                        colors = textFieldColors,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Button(
+                                        onClick = {
+                                            val p = newPortText.toIntOrNull()
+                                            if (p != null && p in 1..65535) {
+                                                onAddForwardedPort.invoke(p)
+                                                newPortText = ""
+                                            }
+                                        },
+                                        enabled = (newPortText.toIntOrNull() ?: 0) in 1..65535,
+                                        colors = ButtonDefaults.buttonColors(containerColor = AgAccentBlue, contentColor = Color.White),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("Add", fontFamily = googleSans)
+                                    }
+                                }
+                            }
+                            if (onOpenWebPreview != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val firstPort = forwardedPorts.firstOrNull() ?: 3000
+                                        onOpenWebPreview.invoke("http://127.0.0.1:$firstPort")
+                                        onClose?.invoke()
+                                    },
+                                    border = BorderStroke(1.dp, AgCardBorder),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(16.dp), tint = AgAccentBlue)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Open Split Web Preview", fontFamily = googleSans, color = Color.White)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Git Authentication & Workspace Portability Card
+                run {
+                    var gitPatInput by remember { mutableStateOf(secretStorage?.getGitPat().orEmpty()) }
+                    var showGitPat by remember { mutableStateOf(false) }
+                    var sshKeyInput by remember { mutableStateOf(secretStorage?.getSshPrivateKey().orEmpty()) }
+                    var gitNameInput by remember { mutableStateOf(secretStorage?.getGitUserName().orEmpty()) }
+                    var gitEmailInput by remember { mutableStateOf(secretStorage?.getGitUserEmail().orEmpty()) }
+                    var gitAuthMsg by remember { mutableStateOf<String?>(null) }
+                    var showGitSignInDialog by remember { mutableStateOf(false) }
+
+                    var cloneUrlInput by remember { mutableStateOf("") }
+                    var cloneStatusMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+                    var isCloning by remember { mutableStateOf(false) }
+
+                    var showGitSheet by remember { mutableStateOf(false) }
+                    var selectedRepoDir by remember { mutableStateOf<File?>(null) }
+                    var repoStatus by remember { mutableStateOf<dev.agentic.core.network.hub.GitRepoStatus?>(null) }
+                    var commitMessageInput by remember { mutableStateOf("") }
+                    var gitOpMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+                    val workspaceRoot = remember(context) { File(context.filesDir, "workspace") }
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = AgCard,
+                        border = BorderStroke(1.dp, AgCardBorder)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Git Auth, Cloning & Workspace Portability",
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontFamily = googleSans,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = Color.White
+                            )
+                            Text(
+                                text = "Sign in seamlessly or manage manual keys. Encrypted in Android Keystore and synced to PRoot git.",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans),
+                                color = AgMutedText
+                            )
+
+                            var showManualGitFields by remember { mutableStateOf(false) }
+                            val hasGitAccount = gitPatInput.isNotBlank() || sshKeyInput.isNotBlank()
+
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                color = AgMutedSurface,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (hasGitAccount) AgSuccess.copy(alpha = 0.45f) else AgCardBorder
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.AccountCircle,
+                                                contentDescription = null,
+                                                tint = if (hasGitAccount) AgSuccess else AgMutedText,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                            Column {
+                                                Text(
+                                                    text = if (hasGitAccount) {
+                                                        gitNameInput.ifBlank { "Git Account Linked" }
+                                                    } else {
+                                                        "No Git account linked"
+                                                    },
+                                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                                        fontFamily = googleSans,
+                                                        fontWeight = FontWeight.Medium
+                                                    ),
+                                                    color = Color.White
+                                                )
+                                                Text(
+                                                    text = if (hasGitAccount) {
+                                                        gitEmailInput.ifBlank { "Authenticated via Keystore -> PRoot" }
+                                                    } else {
+                                                        "Sign in with GitHub or GitLab in one tap"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                                    color = if (hasGitAccount) AgSuccess else AgMutedText
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (!hasGitAccount) {
+                                            Button(
+                                                onClick = { showGitSignInDialog = true },
+                                                colors = ButtonDefaults.buttonColors(containerColor = AgAccentBlue, contentColor = Color.White),
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Text("Sign in to Git", fontFamily = googleSans)
+                                            }
+                                        } else {
+                                            OutlinedButton(
+                                                onClick = { showGitSignInDialog = true },
+                                                border = BorderStroke(1.dp, AgCardBorder),
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Text("Switch Account", fontFamily = googleSans, color = Color.White)
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    secretStorage?.clearGitPat()
+                                                    secretStorage?.clearSshPrivateKey()
+                                                    secretStorage?.saveGitUserIdentity("", "")
+                                                    dev.agentic.core.designsystem.clearGitProviderSessionCookies()
+                                                    gitPatInput = ""
+                                                    sshKeyInput = ""
+                                                    gitNameInput = ""
+                                                    gitEmailInput = ""
+                                                    onSyncGitCredentialsToRootfs?.invoke()
+                                                    gitAuthMsg = "Logged out of Git"
+                                                },
+                                                border = BorderStroke(1.dp, AgError.copy(alpha = 0.5f)),
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Text("Log out of Git", fontFamily = googleSans, color = AgError)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (showGitSignInDialog) {
+                                dev.agentic.core.designsystem.GitAccountSignInDialog(
+                                    onDismiss = { showGitSignInDialog = false },
+                                    onSignedIn = { acct ->
+                                        secretStorage?.saveGitPat(acct.pat)
+                                        secretStorage?.saveGitUserIdentity(acct.userName, acct.userEmail)
+                                        gitPatInput = acct.pat
+                                        gitNameInput = acct.userName
+                                        gitEmailInput = acct.userEmail
+                                        onSyncGitCredentialsToRootfs?.invoke()
+                                        showGitSignInDialog = false
+                                        gitAuthMsg = "Signed in as ${acct.userName} (${acct.provider})"
+                                    }
+                                )
+                            }
+
+                            Text(
+                                text = if (showManualGitFields) "Hide Manual Token / SSH Settings ▲" else "Advanced: Enter Manual Token or SSH Key ▼",
+                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = googleSans),
+                                color = AgMutedText,
+                                modifier = Modifier
+                                    .clickable { showManualGitFields = !showManualGitFields }
+                                    .padding(vertical = 2.dp)
+                            )
+
+                            AnimatedVisibility(visible = showManualGitFields) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedTextField(
+                                        value = gitPatInput,
+                                        onValueChange = { gitPatInput = it; gitAuthMsg = null },
+                                        label = { Text("GitHub / GitLab PAT (optional)") },
+                                        colors = textFieldColors,
+                                        visualTransformation = if (showGitPat) VisualTransformation.None else PasswordVisualTransformation(),
+                                        trailingIcon = {
+                                            IconButton(onClick = { showGitPat = !showGitPat }) {
+                                                Icon(
+                                                    imageVector = if (showGitPat) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                    contentDescription = "Toggle PAT visibility",
+                                                    tint = AgMutedText
+                                                )
+                                            }
+                                        },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = sshKeyInput,
+                                        onValueChange = { sshKeyInput = it; gitAuthMsg = null },
+                                        label = { Text("SSH Private Key PEM (optional)") },
+                                        colors = textFieldColors,
+                                        maxLines = 3,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedTextField(
+                                            value = gitNameInput,
+                                            onValueChange = { gitNameInput = it; gitAuthMsg = null },
+                                            label = { Text("Git Name") },
+                                            colors = textFieldColors,
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = gitEmailInput,
+                                            onValueChange = { gitEmailInput = it; gitAuthMsg = null },
+                                            label = { Text("Git Email") },
+                                            colors = textFieldColors,
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                secretStorage?.let { store ->
+                                                    if (gitPatInput.isBlank()) store.clearGitPat() else store.saveGitPat(gitPatInput)
+                                                    if (sshKeyInput.isBlank()) store.clearSshPrivateKey() else store.saveSshPrivateKey(sshKeyInput)
+                                                    store.saveGitUserIdentity(gitNameInput, gitEmailInput)
+                                                }
+                                                onSyncGitCredentialsToRootfs?.invoke()
+                                                gitAuthMsg = "Git credentials saved to Keystore & synced to PRoot"
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = AgAccentBlue, contentColor = Color.White),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Save Git Auth", fontFamily = googleSans)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                secretStorage?.clearGitPat()
+                                                secretStorage?.clearSshPrivateKey()
+                                                secretStorage?.saveGitUserIdentity("", "")
+                                                gitPatInput = ""
+                                                sshKeyInput = ""
+                                                gitNameInput = ""
+                                                gitEmailInput = ""
+                                                onSyncGitCredentialsToRootfs?.invoke()
+                                                gitAuthMsg = "Git credentials cleared"
+                                            },
+                                            border = BorderStroke(1.dp, AgCardBorder),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Text("Clear", fontFamily = googleSans, color = AgForeground)
+                                        }
+                                    }
+                                }
+                            }
+                            if (gitAuthMsg != null) {
+                                Text(
+                                    text = gitAuthMsg!!,
+                                    color = AgSuccess,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans)
+                                )
+                            }
+
+                            HorizontalDivider(color = AgCardBorder, thickness = 1.dp)
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = cloneUrlInput,
+                                    onValueChange = { cloneUrlInput = it; cloneStatusMsg = null },
+                                    label = { Text("Clone Repo URL (https://...)") },
+                                    colors = textFieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    onClick = {
+                                        val url = cloneUrlInput.trim()
+                                        isCloning = true
+                                        cloneStatusMsg = null
+                                        scope.launch(Dispatchers.IO) {
+                                            val res = dev.agentic.core.network.hub.GitWorkspaceManager.shallowClone(
+                                                repoUrl = url,
+                                                targetRoot = workspaceRoot,
+                                                pat = secretStorage?.getGitPat()
+                                            )
+                                            withContext(Dispatchers.Main) {
+                                                isCloning = false
+                                                cloneStatusMsg = res.fold(
+                                                    onSuccess = { dir ->
+                                                        cloneUrlInput = ""
+                                                        "Cloned into ${dir.parentFile?.name}/${dir.name}" to true
+                                                    },
+                                                    onFailure = { err ->
+                                                        val msg = err.message ?: "Clone failed"
+                                                        val needsAuth = msg.contains("auth", ignoreCase = true) ||
+                                                            msg.contains("username", ignoreCase = true) ||
+                                                            msg.contains("credential", ignoreCase = true) ||
+                                                            msg.contains("401") ||
+                                                            msg.contains("403") ||
+                                                            msg.contains("permission denied", ignoreCase = true)
+                                                        if (needsAuth && secretStorage?.getGitPat().isNullOrBlank() && secretStorage?.getSshPrivateKey().isNullOrBlank()) {
+                                                            showGitSignInDialog = true
+                                                        }
+                                                        msg to false
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    },
+                                    enabled = !isCloning && cloneUrlInput.isNotBlank(),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AgAccentBlue, contentColor = Color.White),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text(if (isCloning) "..." else "Clone", fontFamily = googleSans)
+                                }
+                            }
+                            cloneStatusMsg?.let { (msg, ok) ->
+                                Text(
+                                    text = msg,
+                                    color = if (ok) AgSuccess else AgError,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans)
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    val repos = dev.agentic.core.network.hub.GitWorkspaceManager.listWorkspaces(workspaceRoot)
+                                    val initial = repos.firstOrNull()
+                                    selectedRepoDir = initial
+                                    repoStatus = initial?.let { dev.agentic.core.network.hub.GitWorkspaceManager.getGitStatus(it) }
+                                    gitOpMsg = null
+                                    showGitSheet = true
+                                },
+                                border = BorderStroke(1.dp, AgCardBorder),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Open Git Branch & Commit Sheet", fontFamily = googleSans, color = Color.White)
+                            }
+
+                            if (onExportAgproj != null || onImportAgproj != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (onExportAgproj != null) {
+                                        OutlinedButton(
+                                            onClick = { onExportAgproj.invoke() },
+                                            border = BorderStroke(1.dp, AgCardBorder),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Export .agproj", fontFamily = googleSans, color = AgForeground)
+                                        }
+                                    }
+                                    if (onImportAgproj != null) {
+                                        OutlinedButton(
+                                            onClick = { onImportAgproj.invoke() },
+                                            border = BorderStroke(1.dp, AgCardBorder),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Import .agproj", fontFamily = googleSans, color = AgForeground)
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (onPickSafSyncFolder != null) {
+                                HorizontalDivider(color = AgCardBorder, thickness = 1.dp)
+                                Text(
+                                    text = "Two-Way SAF Folder Sync",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = googleSans, fontWeight = FontWeight.SemiBold),
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = safSyncTreeUri?.let { "Linked: $it" } ?: "No external Android folder linked yet.",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                    color = AgMutedText
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { onPickSafSyncFolder.invoke() },
+                                        border = BorderStroke(1.dp, AgCardBorder),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Link Folder", fontFamily = googleSans, color = AgForeground)
+                                    }
+                                    if (onRunSafSync != null && !safSyncTreeUri.isNullOrBlank()) {
+                                        Button(
+                                            onClick = { onRunSafSync.invoke() },
+                                            colors = ButtonDefaults.buttonColors(containerColor = AgAccentBlue, contentColor = Color.White),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Sync Now", fontFamily = googleSans)
+                                        }
+                                    }
+                                }
+                                if (!safSyncStatusText.isNullOrBlank()) {
+                                    Text(
+                                        text = safSyncStatusText,
+                                        color = AgSuccess,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (showGitSheet) {
+                        @OptIn(ExperimentalMaterial3Api::class)
+                        ModalBottomSheet(
+                            onDismissRequest = { showGitSheet = false },
+                            containerColor = AgCard
+                        ) {
+                            val repos = remember(showGitSheet) {
+                                dev.agentic.core.network.hub.GitWorkspaceManager.listWorkspaces(workspaceRoot)
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "Git Branch & Commit",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontFamily = googleSans, fontWeight = FontWeight.SemiBold),
+                                    color = Color.White
+                                )
+                                if (repos.isEmpty()) {
+                                    Text(
+                                        text = "No local workspace repositories found in ${workspaceRoot.name}/.",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans),
+                                        color = AgMutedText
+                                    )
+                                } else {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        repos.forEach { dir ->
+                                            val sel = selectedRepoDir?.absolutePath == dir.absolutePath
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (sel) AgAccentBlue.copy(alpha = 0.22f) else AgMutedSurface,
+                                                border = BorderStroke(1.dp, if (sel) AgAccentBlue else AgCardBorder),
+                                                modifier = Modifier.clickable {
+                                                    selectedRepoDir = dir
+                                                    repoStatus = dev.agentic.core.network.hub.GitWorkspaceManager.getGitStatus(dir)
+                                                    gitOpMsg = null
+                                                }
+                                            ) {
+                                                Text(
+                                                    text = dir.name,
+                                                    color = Color.White,
+                                                    fontSize = 12.sp,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    val st = repoStatus
+                                    if (st != null) {
+                                        Text(
+                                            text = if (st.isGitRepo) "Branch: ${st.currentBranch} (${st.changedFiles.size} changed)" else (st.error ?: "Not a Git repo"),
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = if (st.isGitRepo) AgAccentBlue else AgMutedText
+                                        )
+                                        if (st.branches.isNotEmpty()) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                st.branches.forEach { br ->
+                                                    val activeBr = br == st.currentBranch
+                                                    Surface(
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = if (activeBr) AgSuccess.copy(alpha = 0.2f) else AgMutedSurface,
+                                                        border = BorderStroke(1.dp, if (activeBr) AgSuccess else AgCardBorder),
+                                                        modifier = Modifier.clickable {
+                                                            val repo = selectedRepoDir ?: return@clickable
+                                                            scope.launch(Dispatchers.IO) {
+                                                                val res = dev.agentic.core.network.hub.GitWorkspaceManager.checkoutBranch(repo, br)
+                                                                val refreshed = dev.agentic.core.network.hub.GitWorkspaceManager.getGitStatus(repo)
+                                                                withContext(Dispatchers.Main) {
+                                                                    repoStatus = refreshed
+                                                                    gitOpMsg = res.fold(
+                                                                        onSuccess = { it to true },
+                                                                        onFailure = { (it.message ?: "Checkout failed") to false }
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    ) {
+                                                        Text(
+                                                            text = br,
+                                                            color = Color.White,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontSize = 11.sp,
+                                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (st.changedFiles.isNotEmpty()) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                st.changedFiles.take(8).forEach { cf ->
+                                                    Text(
+                                                        text = "${cf.status.padEnd(2)} ${cf.path}",
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 11.sp,
+                                                        color = AgForeground
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (st.isGitRepo) {
+                                            OutlinedTextField(
+                                                value = commitMessageInput,
+                                                onValueChange = { commitMessageInput = it },
+                                                label = { Text("Commit message") },
+                                                colors = textFieldColors,
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            Button(
+                                                onClick = {
+                                                    val repo = selectedRepoDir ?: return@Button
+                                                    if (secretStorage?.getGitUserName().isNullOrBlank() &&
+                                                        secretStorage?.getGitUserEmail().isNullOrBlank() &&
+                                                        secretStorage?.getGitPat().isNullOrBlank() &&
+                                                        secretStorage?.getSshPrivateKey().isNullOrBlank()
+                                                    ) {
+                                                        showGitSignInDialog = true
+                                                        return@Button
+                                                    }
+                                                    scope.launch(Dispatchers.IO) {
+                                                        val res = dev.agentic.core.network.hub.GitWorkspaceManager.stageAndCommit(
+                                                            repoDir = repo,
+                                                            message = commitMessageInput,
+                                                            authorName = secretStorage?.getGitUserName(),
+                                                            authorEmail = secretStorage?.getGitUserEmail()
+                                                        )
+                                                        val refreshed = dev.agentic.core.network.hub.GitWorkspaceManager.getGitStatus(repo)
+                                                        withContext(Dispatchers.Main) {
+                                                            repoStatus = refreshed
+                                                            gitOpMsg = res.fold(
+                                                                onSuccess = {
+                                                                    commitMessageInput = ""
+                                                                    it to true
+                                                                },
+                                                                onFailure = { (it.message ?: "Commit failed") to false }
+                                                            )
+                                                        }
+                                                    }
+                                                },
+                                                enabled = commitMessageInput.isNotBlank(),
+                                                colors = ButtonDefaults.buttonColors(containerColor = AgAccentBlue, contentColor = Color.White),
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text("Stage All & Commit", fontFamily = googleSans)
+                                            }
+                                        }
+                                    }
+                                    gitOpMsg?.let { (msg, ok) ->
+                                        Text(
+                                            text = msg,
+                                            color = if (ok) AgSuccess else AgError,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(12.dp))
+                            }
+                        }
+                    }
+                }
+
                 // Card 5: Diagnostics & Logs
                 var showLogs by remember { mutableStateOf(false) }
                 var logLines by remember { mutableStateOf("") }
                 var logsCopiedMsg by remember { mutableStateOf<String?>(null) }
+                val patchReport = dev.agentic.core.network.jetski.JetskiBundleLoader.lastPatchReport
+                val missedPatches = patchReport?.missingCorePatches().orEmpty()
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
@@ -1005,6 +2118,27 @@ fun SettingsScreen(
                                 text = if (showLogs) "Hide" else "Show",
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
                                 color = AgAccentBlue
+                            )
+                        }
+                        if (missedPatches.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color(0xFFFFB74D).copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, Color(0xFFFFB74D).copy(alpha = 0.45f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Bundle Patch Resilience Warning: missed mobile anchors (${missedPatches.joinToString(", ")}). Upstream UI may have changed.",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                    color = Color(0xFFFFCC80),
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        } else if (patchReport != null) {
+                            Text(
+                                text = "Bundle Patch Health: All mobile UI hooks verified.",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                color = AgSuccess
                             )
                         }
                         if (showLogs) {
@@ -1072,7 +2206,7 @@ fun SettingsScreen(
                 }
 
                 Text(
-                    text = "Antigravity for Android • v1.2.0",
+                    text = "Antigravity for Android • v1.3.0",
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
                     color = AgSubtleText,
                     modifier = Modifier

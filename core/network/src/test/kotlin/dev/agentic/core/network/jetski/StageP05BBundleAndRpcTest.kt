@@ -353,7 +353,7 @@ class StageP05BBundleAndRpcTest {
         )
         val modelLabels = userStatusJson2["cascadeModelConfigData"]!!.jsonObject["clientModelConfigs"]!!.jsonArray
             .map { it.jsonObject["label"]!!.jsonPrimitive.content }
-        assertTrue(modelLabels.contains("Gemini 4 Argon (Medium)"))
+        assertFalse(modelLabels.contains("Gemini 4 Argon (Medium)"))
         assertTrue(modelLabels.contains("Gemini 3.8 Flash (High)"))
         assertTrue(modelLabels.contains("Claude Opus 5.5 (Medium)"))
         assertTrue(modelLabels.contains("Claude Sonnet 5.5 (Medium)"))
@@ -371,7 +371,7 @@ class StageP05BBundleAndRpcTest {
             GrpcWebFrameCodec.decodeFrames(quotaSummaryResp.body)[0].utf8Text
         ).jsonObject["response"]!!.jsonObject["groups"]!!.jsonArray
         assertEquals(
-            listOf("Gemini Models", "Claude and GPT models", "Gemini 4 Argon"),
+            listOf("Gemini Models", "Claude and GPT models"),
             quotaGroups.map { it.jsonObject["displayName"]!!.jsonPrimitive.content }
         )
         val startResp = handler.handleRequest(
@@ -420,10 +420,11 @@ class StageP05BBundleAndRpcTest {
     }
 
     @Test
-    fun `version comparison detects outdated builds before 2_36_0`() {
-        assertTrue(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.36.0"))
-        assertTrue(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.36.0-5596661662220288"))
-        assertTrue(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.37.0"))
+    fun `version comparison detects outdated builds before 2_38_0`() {
+        assertTrue(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.38.0"))
+        assertTrue(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.38.0-4725664708952064"))
+        assertTrue(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.39.0"))
+        assertFalse(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.36.0"))
         assertFalse(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.35.2"))
         assertFalse(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("2.32.1"))
         assertFalse(dev.agentic.core.network.hub.BackendProvisioningManager.isVersionAtLeast("unknown"))
@@ -443,6 +444,9 @@ class StageP05BBundleAndRpcTest {
             foo:1});
             E.createElement(Ljd,{open:h,isModelListLoading:t,finalFocus:D?E:void 0,footerExtra:h,orchestratorPick:A});
             models:{feature:{hideThinkingEffort:!0}};
+            avatarSpacer:{feature:!0};
+            var Nmb={startIndex:-50},Qmb={expansion:{minBatchSize:15,multiplier:.5,maxBatchSize:50},timing:{throttleMs:100}};
+            ({getZoomLevel:()=>1,appVersion:O9(),revealInFilePicker:()=>{}});
             E.createElement("span",{className:kj("flex shrink-0 pl-1 opacity-50",f&&kj("can-hover:hidden can-hover:group-hover:flex can-hover:group-data-[highlighted]:flex",!m&&"can-hover:group-focus:flex"))},E.createElement(rx,{name:"chevron_right",size:14}));
             var yae={feature:{visible:!1},applyAll:[{runtimeGating:{customFlag:"enable-orchestrator-model-selection"},feature:{visible:!0}}],important:[W$]};
         """.trimIndent()
@@ -480,6 +484,22 @@ class StageP05BBundleAndRpcTest {
             assertTrue("Tablet mode should honor landscape orientation", servedHtml.contains("if (m === 'Tablet') return h <= 0 || w >= h;"))
             assertTrue("chevron should include data-agy-submenu-arrow", patched.contains("""{"data-agy-submenu-arrow":"1""""))
             assertTrue("orchestratorModel gate should be visible", patched.contains("""yae={feature:{visible:!0},applyAll:[{runtimeGating:{customFlag:"enable-orchestrator-model-selection"}"""))
+            assertTrue("avatarSpacer should be disabled on mobile", patched.contains("avatarSpacer:{feature:!1}"))
+            assertTrue("appVersion should be overridden to 1.3.0", patched.contains("""appVersion:"1.3.0""""))
+            assertTrue("zoom menu item should be hidden in CSS", servedHtml.contains("""[data-testid="app-logo-menu-zoom-trigger"]"""))
+            assertTrue("window controls reserve should be hidden in CSS", servedHtml.contains("""[data-testid="window-controls-reserve"]"""))
+            assertTrue("Android back handler should be injected", servedHtml.contains("__agyHandleAndroidBack"))
+            assertTrue("newest chat first slice should be reduced to -12", patched.contains("{startIndex:-12}"))
+            assertTrue("step expansion batch should be smoothed", patched.contains("minBatchSize:10,multiplier:.35,maxBatchSize:20"))
+            assertTrue("smart conversation loader should be injected", servedHtml.contains("setupSmartConversationLoader"))
+            assertTrue("sidebar width should leave 60px right backdrop reveal gap", servedHtml.contains("calc(100vw - 60px)"))
+            assertTrue("dynamic sidebar blur variable should be present", servedHtml.contains("--agy-sb-blur"))
+            assertTrue("holiday snow dismiss button should be auto-hidden by default", servedHtml.contains("""[data-testid="holiday-frost-dismiss-button"]"""))
+            assertTrue("snow ridge tap auto-hide helper should be injected", servedHtml.contains("setupHolidaySnowDismissAutoHide"))
+            assertTrue(
+                "patch report should record all core anchors as matched",
+                JetskiBundleLoader.lastPatchReport?.missingCorePatches()?.isEmpty() == true
+            )
         } finally {
             tempFile.delete()
         }

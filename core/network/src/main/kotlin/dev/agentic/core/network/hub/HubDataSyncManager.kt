@@ -76,21 +76,36 @@ class HubDataSyncManager(
     private var lastSyncSummary: SyncSummary? = null
     @Volatile
     private var isLowBatteryDeferred: Boolean = false
+    @Volatile
+    private var isThermalThrottled: Boolean = false
+
+    fun isPowerThrottled(): Boolean = isLowBatteryDeferred || isThermalThrottled
 
     /**
-     * Updates device battery status. When low battery (< 15% and not charging) is flagged,
-     * non-essential background sync requests are deferred to preserve power.
+     * Updates device battery and thermal status. When low battery (< 15% and not charging)
+     * or severe thermal pressure (`thermalStatus >= 3` / THERMAL_STATUS_SEVERE) is active,
+     * non-essential background sync requests are deferred to preserve power and thermals.
      */
-    fun updateBatteryState(batteryPercent: Int, isCharging: Boolean) {
-        val shouldDefer = !isCharging && batteryPercent in 1..14
-        if (shouldDefer != isLowBatteryDeferred) {
-            isLowBatteryDeferred = shouldDefer
-            if (shouldDefer) {
-                Log.i(TAG, "Low battery detected (${batteryPercent}%); non-critical background sync will be deferred.")
+    fun updatePowerAndThermalState(batteryPercent: Int, isCharging: Boolean, thermalStatus: Int = 0) {
+        val nextBattery = !isCharging && batteryPercent in 1..14
+        val nextThermal = thermalStatus >= 3
+        if (nextBattery != isLowBatteryDeferred || nextThermal != isThermalThrottled) {
+            isLowBatteryDeferred = nextBattery
+            isThermalThrottled = nextThermal
+            if (isPowerThrottled()) {
+                runCatching {
+                    Log.i(TAG, "Power/thermal throttling active (battery=${batteryPercent}%, charging=$isCharging, thermal=$thermalStatus); deferring non-critical sync.")
+                }
             } else {
-                Log.i(TAG, "Battery normal or charging (${batteryPercent}%); sync throttle relaxed.")
+                runCatching {
+                    Log.i(TAG, "Power/thermal state normal (battery=${batteryPercent}%, thermal=$thermalStatus); sync throttle relaxed.")
+                }
             }
         }
+    }
+
+    fun updateBatteryState(batteryPercent: Int, isCharging: Boolean) {
+        updatePowerAndThermalState(batteryPercent, isCharging, if (isThermalThrottled) 3 else 0)
     }
 
     /**
@@ -104,8 +119,8 @@ class HubDataSyncManager(
             if (!force && cached != null && (now - lastSyncedAtMs) < 3_000L) {
                 return@withContext Result.success(cached)
             }
-            if (!force && isLowBatteryDeferred && cached != null && (now - lastSyncedAtMs) < 60_000L) {
-                Log.i(TAG, "Background sync deferred due to low battery (< 15%); returning cached summary.")
+            if (!force && isPowerThrottled() && cached != null && (now - lastSyncedAtMs) < 60_000L) {
+                Log.i(TAG, "Background sync deferred due to battery/thermal throttling; returning cached summary.")
                 return@withContext Result.success(cached)
             }
 

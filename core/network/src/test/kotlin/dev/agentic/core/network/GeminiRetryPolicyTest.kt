@@ -286,4 +286,40 @@ class GeminiRetryPolicyTest {
             assertTrue(true)
         }
     }
+
+    @Test
+    fun `validateApiKey returns clear success and error messages`() = runBlocking {
+        val okClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("""{"models":[]}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val okProvider = GeminiModelProvider(apiKeyProvider = { "valid-key" }, httpClient = okClient)
+        val okResult = okProvider.validateApiKey()
+        assertTrue(okResult.isSuccess)
+
+        val badClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(400)
+                    .message("Bad Request")
+                    .body("""{"error":{"message":"API key not valid."}}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val badProvider = GeminiModelProvider(apiKeyProvider = { "bad-key" }, httpClient = badClient)
+        val badResult = badProvider.validateApiKey()
+        assertTrue(badResult.isFailure)
+        val msg = badResult.exceptionOrNull()?.message.orEmpty()
+        assertTrue("Expected clear invalid key message, got: $msg", msg.contains("Invalid or restricted Gemini API key"))
+        assertTrue("Expected extracted error detail, got: $msg", msg.contains("API key not valid."))
+    }
 }

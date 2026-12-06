@@ -126,6 +126,46 @@ class GeminiModelProvider internal constructor(
     }
 
     /**
+     * Validates a Gemini API key by querying the lightweight `/models?pageSize=1` endpoint.
+     */
+    suspend fun validateApiKey(candidateKey: String? = apiKeyProvider()): Result<String> = withContext(Dispatchers.IO) {
+        val trimmed = candidateKey?.trim().orEmpty()
+        if (trimmed.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Enter a Gemini API key first."))
+        }
+        val url = "${baseUrl.trimEnd('/')}/models?pageSize=1"
+        val req = Request.Builder()
+            .url(url)
+            .get()
+            .header("x-goog-api-key", trimmed)
+            .build()
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string()?.take(400).orEmpty()
+                if (resp.isSuccessful) {
+                    Result.success("API key verified (Gemini API reachable)")
+                } else {
+                    Result.failure(IOException(formatGeminiHttpError(resp.code, body)))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(IOException("Unable to reach Gemini API: ${e.message}", e))
+        }
+    }
+
+    private fun formatGeminiHttpError(statusCode: Int, errBody: String): String {
+        val detail = runCatching {
+            json.parseToJsonElement(errBody).jsonObject["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: errBody.ifBlank { "HTTP $statusCode" }
+        return when (statusCode) {
+            400, 401, 403 -> "Invalid or restricted Gemini API key (HTTP $statusCode): $detail"
+            429 -> "Gemini API rate limit or quota exceeded (HTTP 429): $detail"
+            404 -> "Requested Gemini model not found (HTTP 404): $detail"
+            else -> "Gemini API HTTP $statusCode: $detail"
+        }
+    }
+
+    /**
      * Non-streaming unary execution hitting `:generateContent` directly.
      * Useful for diagnostic checks, single-turn tool calls, and API compatibility probes.
      */
@@ -202,7 +242,7 @@ class GeminiModelProvider internal constructor(
                     delay(backoff)
                     continue
                 }
-                throw IOException("Gemini API HTTP $statusCode: $errBody")
+                throw IOException(formatGeminiHttpError(statusCode, errBody))
             }
 
             return try {

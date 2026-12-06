@@ -346,7 +346,7 @@ class RemoteHubProxyHandlerTest {
     }
 
     @Test
-    fun `relayRequest preserves live quota groups and guarantees all 3 desktop usage groups`() = runBlocking {
+    fun `relayRequest preserves live quota groups and omits removed Argon group`() = runBlocking {
         val server = mockServer ?: error("Server not started")
         val upstreamQuotaJson = """
             {
@@ -407,7 +407,7 @@ class RemoteHubProxyHandlerTest {
         assertTrue("Must preserve live remainingFraction 0.69", jsonPayload.contains("0.69"))
         assertTrue("Must include Gemini Models group", jsonPayload.contains("Gemini Models"))
         assertTrue("Must include Claude and GPT models group", jsonPayload.contains("Claude and GPT models"))
-        assertTrue("Must include Gemini 4 Argon group", jsonPayload.contains("Gemini 4 Argon"))
+        assertFalse("Must not include removed Gemini 4 Argon group", jsonPayload.contains("Gemini 4 Argon"))
         assertTrue("Must ensure description is populated when resetTime is present", jsonPayload.contains("Quota window reset"))
     }
 }

@@ -37,4 +37,35 @@ class KeystoreSecretStorage(context: Context) {
     fun clearApiKey(providerId: String) {
         sharedPreferences.edit().remove("key_$providerId").apply()
     }
+
+    fun saveGitPat(token: String) {
+        sharedPreferences.edit().putString("git_pat", token.trim()).apply()
+    }
+
+    fun getGitPat(): String? = sharedPreferences.getString("git_pat", null)?.takeIf { it.isNotBlank() }
+
+    fun clearGitPat() {
+        sharedPreferences.edit().remove("git_pat").apply()
+    }
+
+    fun saveSshPrivateKey(pem: String) {
+        sharedPreferences.edit().putString("git_ssh_key", pem.trim()).apply()
+    }
+
+    fun getSshPrivateKey(): String? = sharedPreferences.getString("git_ssh_key", null)?.takeIf { it.isNotBlank() }
+
+    fun clearSshPrivateKey() {
+        sharedPreferences.edit().remove("git_ssh_key").apply()
+    }
+
+    fun saveGitUserIdentity(name: String, email: String) {
+        sharedPreferences.edit()
+            .putString("git_user_name", name.trim())
+            .putString("git_user_email", email.trim())
+            .apply()
+    }
+
+    fun getGitUserName(): String? = sharedPreferences.getString("git_user_name", null)?.takeIf { it.isNotBlank() }
+
+    fun getGitUserEmail(): String? = sharedPreferences.getString("git_user_email", null)?.takeIf { it.isNotBlank() }
 }

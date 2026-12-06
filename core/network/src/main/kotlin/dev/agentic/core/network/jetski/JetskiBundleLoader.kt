@@ -52,9 +52,37 @@ sealed interface BundleValidationResult {
  *    (fast-path offset 163294824 or dynamic Central Directory discovery),
  * without extracting loose files to disk.
  */
+data class JetskiPatchReport(
+    val splitMatched: Boolean,
+    val cloudHierarchyMatched: Boolean,
+    val browserAuxMatched: Boolean,
+    val menuMobileMatched: Boolean,
+    val modelFinalFocusMatched: Boolean,
+    val chevronMatched: Boolean,
+    val hideThinkingEffortFixed: Boolean,
+    val avatarSpacerFixed: Boolean,
+    val appVersionMatched: Boolean,
+    val newestFirstFixed: Boolean,
+    val orchestratorMergedMatched: Boolean
+) {
+    fun missingCorePatches(): List<String> = buildList {
+        if (!cloudHierarchyMatched) add("cloudHierarchy")
+        if (!browserAuxMatched) add("browserAux")
+        if (!menuMobileMatched) add("menuMobile")
+        if (!modelFinalFocusMatched) add("modelFinalFocus")
+        if (!chevronMatched) add("chevron")
+        if (!avatarSpacerFixed) add("avatarSpacer")
+        if (!appVersionMatched) add("appVersion")
+        if (!newestFirstFixed) add("newestFirst")
+        if (!orchestratorMergedMatched) add("orchestrator")
+    }
+}
+
 class JetskiBundleLoader {
 
     companion object {
+        const val KNOWN_238_ARM64_ZIP_OFFSET = 187_918_349L
+        const val KNOWN_238_ARM64_ZIP_LENGTH = 6_481_915L
         const val KNOWN_236_ARM64_ZIP_OFFSET = 182_982_794L
         const val KNOWN_236_ARM64_ZIP_LENGTH = 6_282_470L
         const val KNOWN_235_ARM64_ZIP_OFFSET = 177_192_349L
@@ -63,6 +91,9 @@ class JetskiBundleLoader {
         const val KNOWN_DESKTOP_ZIP_LENGTH = 5_930_366L
         const val KNOWN_ARM64_ZIP_OFFSET = 171_652_889L
         const val KNOWN_ARM64_ZIP_LENGTH = 5_930_366L
+
+        @Volatile
+        var lastPatchReport: JetskiPatchReport? = null
 
         private const val LOCAL_FILE_HEADER_SIG = 0x04034B50
         private const val CENTRAL_DIR_HEADER_SIG = 0x02014B50
@@ -146,15 +177,15 @@ class JetskiBundleLoader {
             Thread({
                 runCatching {
                     if (cachedPatchedMainJs == null && entries.containsKey("main.js")) {
-                        readAssetBytes("main.js")?.let { patchMainJsForMobile(it) }
+                        getOrPatchMainJs()
                     }
                 }
             }, "agy-bundle-prewarm").start()
         }
 
-        private fun findJsObjectPropertySpan(text: String, propertyName: String): IntRange? {
+        private fun findJsObjectPropertySpan(text: String, propertyName: String, startFrom: Int = 0): IntRange? {
             val prefix = "$propertyName:{"
-            var searchFrom = 0
+            var searchFrom = startFrom
             while (true) {
                 val idx = text.indexOf(prefix, searchFrom)
                 if (idx < 0) return null
@@ -198,6 +229,39 @@ class JetskiBundleLoader {
             }
         }
 
+        private fun diskPatchedMainJsFile(): File? {
+            val dir = backingFile.parentFile ?: return null
+            return File(dir, "${backingFile.name}.patched_v130_p2_${backingFile.length()}_${backingFile.lastModified()}.js")
+        }
+
+        @Synchronized
+        private fun getOrPatchMainJs(): ByteArray? {
+            cachedPatchedMainJs?.let { return it }
+            val diskCache = diskPatchedMainJsFile()
+            if (diskCache != null && diskCache.exists() && diskCache.length() > 1_000_000L) {
+                val cached = runCatching { diskCache.readBytes() }.getOrNull()
+                if (cached != null) {
+                    cachedPatchedMainJs = cached
+                    return cached
+                }
+            }
+            val raw = readAssetBytes("main.js") ?: return null
+            val patched = patchMainJsForMobile(raw)
+            if (diskCache != null) {
+                runCatching {
+                    diskCache.parentFile?.listFiles()?.forEach { f ->
+                        if (f.name.startsWith("${backingFile.name}.patched_") && f.name != diskCache.name) {
+                            f.delete()
+                        }
+                    }
+                    val tmp = File(diskCache.parentFile, "${diskCache.name}.tmp")
+                    tmp.writeBytes(patched)
+                    tmp.renameTo(diskCache)
+                }
+            }
+            return patched
+        }
+
         private fun patchMainJsForMobile(raw: ByteArray): ByteArray {
             cachedPatchedMainJs?.let { return it }
             var text = raw.toString(Charsets.UTF_8)
@@ -220,7 +284,13 @@ class JetskiBundleLoader {
             // Keep Antigravity's V4 Electron sidebar/UI on Android (no mobileLayout web shell)
             // while enabling iframe Web Preview/Browser directly inside Electron aux panes.
             var browserAuxMatched = false
-            findJsObjectPropertySpan(text, "browserAuxPane")?.let { span ->
+            val browserAuxAnchor = "browserAuxPane:{feature:!1,applyAll:"
+            val browserAuxSpan = if (text.contains(browserAuxAnchor)) {
+                findJsObjectPropertySpan(text, browserAuxAnchor.removeSuffix(":{feature:!1,applyAll:"), startFrom = text.indexOf(browserAuxAnchor))
+            } else {
+                findJsObjectPropertySpan(text, "browserAuxPane")
+            }
+            browserAuxSpan?.let { span ->
                 val slice = text.substring(span.first, span.last + 1)
                 val hostVar = Regex("""host:\[([A-Za-z0-9_${'$'}]+)\.Web\.""").find(slice)?.groupValues?.getOrNull(1)
                 val iframeFeature = Regex("""userCohort:\["google"\][^\}]*\},feature:([A-Za-z0-9_${'$'}]+)""")
@@ -306,6 +376,57 @@ class JetskiBundleLoader {
                     text = text.replace(target, "models:{feature:{hideThinkingEffort:!1}}")
                     hideThinkingEffortFixed = true
                 }
+                val runtimeAnchor = """get("models")?.hideThinkingEffort===!0"""
+                val rPos = text.indexOf(runtimeAnchor)
+                if (rPos >= 0) {
+                    val start = maxOf(0, rPos - 48)
+                    val end = rPos + runtimeAnchor.length
+                    val slice = text.substring(start, end)
+                    val m = Regex("""[A-Za-z0-9_${'$'}]+\.get\("models"\)\?\.hideThinkingEffort===!0""").find(slice)
+                    if (m != null) {
+                        text = text.replaceRange(start + m.range.first, start + m.range.last + 1, "!1")
+                        hideThinkingEffortFixed = true
+                    }
+                }
+            }
+            var avatarSpacerFixed = false
+            run {
+                val target = "avatarSpacer:{feature:!0}"
+                if (text.contains(target)) {
+                    text = text.replace(target, "avatarSpacer:{feature:!1}")
+                    avatarSpacerFixed = true
+                }
+            }
+            var appVersionMatched = false
+            run {
+                val anchor = "getZoomLevel:"
+                val pos = text.indexOf(anchor)
+                if (pos >= 0) {
+                    val end = minOf(text.length, pos + 260)
+                    val slice = text.substring(pos, end)
+                    val m = Regex("""appVersion:[A-Za-z0-9_${'$'}]+\(\)""").find(slice)
+                    if (m != null) {
+                        text = text.substring(0, pos + m.range.first) +
+                            """appVersion:"1.3.0"""" +
+                            text.substring(pos + m.range.last + 1)
+                        appVersionMatched = true
+                    }
+                }
+            }
+            var newestFirstFixed = false
+            run {
+                val initTarget = "{startIndex:-50}"
+                val batchTarget = "minBatchSize:15,multiplier:.5,maxBatchSize:50"
+                var changed = false
+                if (text.contains(initTarget)) {
+                    text = text.replace(initTarget, "{startIndex:-12}")
+                    changed = true
+                }
+                if (text.contains(batchTarget)) {
+                    text = text.replace(batchTarget, "minBatchSize:10,multiplier:.35,maxBatchSize:20")
+                    changed = true
+                }
+                newestFirstFixed = changed
             }
             var orchestratorMergedMatched = false
             run {
@@ -324,11 +445,32 @@ class JetskiBundleLoader {
                     }
                 }
             }
+            val report = JetskiPatchReport(
+                splitMatched = splitMatched,
+                cloudHierarchyMatched = cloudHierarchyMatched,
+                browserAuxMatched = browserAuxMatched,
+                menuMobileMatched = menuMobileMatched,
+                modelFinalFocusMatched = modelFinalFocusMatched,
+                chevronMatched = chevronMatched,
+                hideThinkingEffortFixed = hideThinkingEffortFixed,
+                avatarSpacerFixed = avatarSpacerFixed,
+                appVersionMatched = appVersionMatched,
+                newestFirstFixed = newestFirstFixed,
+                orchestratorMergedMatched = orchestratorMergedMatched
+            )
+            lastPatchReport = report
             runCatching {
                 android.util.Log.i(
                     "JetskiBundleLoader",
-                    "patchMainJsForMobile: split=$splitMatched cloud=$cloudHierarchyMatched browserAux=$browserAuxMatched menuMobile=$menuMobileMatched finalFocus=$modelFinalFocusMatched hideEffortFixed=$hideThinkingEffortFixed chevron=$chevronMatched orchestrator=$orchestratorMergedMatched"
+                    "patchMainJsForMobile: split=$splitMatched cloud=$cloudHierarchyMatched browserAux=$browserAuxMatched menuMobile=$menuMobileMatched finalFocus=$modelFinalFocusMatched hideEffortFixed=$hideThinkingEffortFixed avatarSpacerFixed=$avatarSpacerFixed appVersion=$appVersionMatched newestFirstFixed=$newestFirstFixed chevron=$chevronMatched orchestrator=$orchestratorMergedMatched"
                 )
+                val missing = report.missingCorePatches()
+                if (missing.isNotEmpty()) {
+                    android.util.Log.w(
+                        "JetskiBundleLoader",
+                        "Upstream bundle patch resilience warning — missed core anchors: ${missing.joinToString(", ")}"
+                    )
+                }
             }
             // 2.29.1 fallback targets
             val submenuTriggerTarget = """A.createElement(DRa,{disabled:d,onClick:p=>{p.stopPropagation();c?.(p)},"""
@@ -349,6 +491,10 @@ class JetskiBundleLoader {
             return patchedBytes
         }
 
+        fun prewarmMainJs() {
+            getOrPatchMainJs()
+        }
+
         fun serveAsset(
             requestPath: String,
             appConfig: JetskiAppConfig
@@ -358,8 +504,11 @@ class JetskiBundleLoader {
 
             // Direct static asset hit
             if (normalized.isNotEmpty() && normalized != "index.html" && entries.containsKey(normalized)) {
-                val raw = readAssetBytes(normalized) ?: return null
-                val bytes = if (normalized == "main.js") patchMainJsForMobile(raw) else raw
+                val bytes = if (normalized == "main.js") {
+                    getOrPatchMainJs() ?: return null
+                } else {
+                    readAssetBytes(normalized) ?: return null
+                }
                 val ext = normalized.substringAfterLast('.', "").lowercase()
                 val mime = MIME_TYPES[ext] ?: "application/octet-stream"
                 return JetskiAssetResponse(
@@ -542,18 +691,24 @@ class JetskiBundleLoader {
                 overflow: hidden !important;
               }
 
-              /* 2. Full Overlay Left Navigation Panel for Phones (body.agy-layout-phone); Tablets/Foldables use laptop-style side-by-side panels */
+              /* 2. Overlay Left Navigation Panel for Phones (body.agy-layout-phone) with 60px right reveal gap & dynamic backdrop blur */
+              body.agy-layout-phone {
+                --agy-sb-blur: 0;
+              }
+              body.agy-layout-phone.agy-sidebar-open {
+                --agy-sb-blur: 1;
+              }
               body.agy-layout-phone .agy-shell .flex-1 [data-testid="sidebar-split"] > .flex:first-child {
                 position: absolute !important;
                 top: 0 !important;
                 bottom: 0 !important;
                 left: 0 !important;
                 right: auto !important;
-                width: 100% !important;
-                max-width: 100% !important;
+                width: calc(100vw - 60px) !important;
+                max-width: calc(100vw - 60px) !important;
                 z-index: 50 !important;
                 background: var(--sidebar, var(--background, #000000)) !important;
-                box-shadow: none !important;
+                box-shadow: 4px 0 24px rgba(0, 0, 0, 0.5) !important;
                 will-change: transform !important;
                 transform: translate3d(-100%, 0, 0) !important;
                 pointer-events: none !important;
@@ -567,10 +722,49 @@ class JetskiBundleLoader {
                 transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s !important;
               }
               body.agy-layout-phone .agy-shell .flex-1 [data-testid="sidebar-split"] > .flex:first-child > div {
-                width: 100vw !important;
-                max-width: 100vw !important;
+                width: calc(100vw - 60px) !important;
+                max-width: calc(100vw - 60px) !important;
                 right: 0 !important;
                 left: auto !important;
+              }
+              body.agy-layout-phone [data-testid="sidebar-popover-backdrop"] + div {
+                width: calc(100vw - 60px) !important;
+                max-width: calc(100vw - 60px) !important;
+              }
+              body.agy-layout-phone.agy-sidebar-dragging #agy-sidebar-scrim {
+                transition: none !important;
+              }
+              #agy-sidebar-scrim {
+                position: absolute !important;
+                inset: 0 !important;
+                z-index: 48 !important;
+                background: rgba(0, 0, 0, calc(var(--agy-sb-blur, 0) * 0.42)) !important;
+                backdrop-filter: blur(calc(var(--agy-sb-blur, 0) * 6px)) !important;
+                -webkit-backdrop-filter: blur(calc(var(--agy-sb-blur, 0) * 6px)) !important;
+                will-change: opacity !important;
+                pointer-events: none !important;
+                transition: background-color 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+              }
+              body.agy-layout-phone.agy-sidebar-open #agy-sidebar-scrim {
+                pointer-events: auto !important;
+              }
+              /* Never hide conversation row icons (archive arrow, kebab 3 dots, pin) during swipe/hold; only suppress floating context menus when sidebar is closed/dragging */
+              body.agy-layout-phone:not(.agy-sidebar-open) [role="menu"][data-agy-sidebar-menu="1"],
+              body.agy-layout-phone.agy-sidebar-dragging [role="menu"][data-agy-sidebar-menu="1"] {
+                opacity: 0 !important;
+                transform: scale(0.96) translateY(-4px) !important;
+                pointer-events: none !important;
+                visibility: hidden !important;
+              }
+              /* Keep seasonal "Hide snow" pill hidden by default on touchscreens; reveal briefly on ridge tap */
+              body.agy-layout-phone [data-testid="holiday-frost-dismiss-button"] {
+                opacity: 0 !important;
+                pointer-events: none !important;
+                transition: opacity 220ms ease !important;
+              }
+              body.agy-layout-phone.agy-snow-dismiss-visible [data-testid="holiday-frost-dismiss-button"] {
+                opacity: 1 !important;
+                pointer-events: auto !important;
               }
               body.agy-layout-phone.agy-sidebar-open button[aria-label="Toggle Side Panel"] {
                 opacity: 0 !important;
@@ -584,9 +778,9 @@ class JetskiBundleLoader {
                 top: 0 !important;
                 bottom: 0 !important;
                 right: 0 !important;
-                left: auto !important;
-                width: 100% !important;
-                max-width: 100% !important;
+                left: 0 !important;
+                width: 100vw !important;
+                max-width: 100vw !important;
                 height: 100% !important;
                 z-index: 40 !important;
                 background-color: var(--background, #000000) !important;
@@ -595,6 +789,43 @@ class JetskiBundleLoader {
                 pointer-events: none !important;
                 visibility: hidden !important;
                 transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 240ms !important;
+              }
+              body.agy-layout-phone [data-testid="aux-pane-split"] [data-testid="sidebar-split"] > .flex:first-child:not([style*="width: 0px"]),
+              body.agy-layout-phone [data-testid="aux-pane-split"] [data-testid="sidebar-split"] > .flex:first-child:not([style*="width: 0px"]) > div {
+                width: 100vw !important;
+                max-width: 100vw !important;
+              }
+              body.agy-layout-phone [data-testid="aux-pane-split"] > div:last-child [data-split-root="true"] > div:last-child,
+              body.agy-layout-phone [data-testid="aux-pane-split"] > div:last-child [data-testid="in-tab-sidebar-overlay"] {
+                position: absolute !important;
+                top: 0 !important;
+                bottom: 0 !important;
+                right: 0 !important;
+                left: 0 !important;
+                width: 100% !important;
+                max-width: 100% !important;
+                min-width: 100% !important;
+                height: 100% !important;
+                z-index: 25 !important;
+                border-left: none !important;
+                background-color: var(--background, #000000) !important;
+                will-change: transform !important;
+                transform: translate3d(100%, 0, 0) !important;
+                pointer-events: none !important;
+                visibility: hidden !important;
+                transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 240ms !important;
+              }
+              body.agy-layout-phone [data-testid="aux-pane-split"] > div:last-child [data-split-root="true"] > div:last-child:not([style*="width: 0px"]),
+              body.agy-layout-phone [data-testid="aux-pane-split"] > div:last-child [data-testid="in-tab-sidebar-overlay"]:not(.hidden) {
+                transform: translate3d(0, 0, 0) !important;
+                pointer-events: auto !important;
+                visibility: visible !important;
+                transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s !important;
+              }
+              body.agy-layout-phone [data-testid="aux-pane-split"] > div:last-child [data-split-root="true"] > div:last-child > div,
+              body.agy-layout-phone [data-testid="aux-pane-split"] > div:last-child [data-testid="in-tab-sidebar-overlay"] > div {
+                width: 100% !important;
+                max-width: 100% !important;
               }
               body.agy-layout-phone .agy-shell:not(:has([data-testid="mobile-layout"])) [data-testid="aux-pane-split"]:has([data-aux-pane-open="true"]) > div:last-child,
               body.agy-layout-phone .agy-shell:not(:has([data-testid="mobile-layout"])) [data-testid="aux-pane-split"]:has([data-side-panel-open="true"]) > div:last-child {
@@ -646,8 +877,14 @@ class JetskiBundleLoader {
                 -webkit-user-select: none !important;
               }
               .agy-shell [role="navigation"],
-              .agy-shell [role="navigation"] .overflow-y-auto {
+              .agy-shell [role="navigation"] .overflow-y-auto,
+              .agy-shell [data-testid="conversation-list-sidebar"],
+              .agy-shell [data-sidebar-scroll-container="true"],
+              .agy-shell [data-testid="conversation-list-sidebar"] .overflow-y-auto {
                 touch-action: pan-y !important;
+                -webkit-overflow-scrolling: touch !important;
+                overflow-y: auto !important;
+                overscroll-behavior-y: contain !important;
                 overscroll-behavior-x: none !important;
               }
               .agy-shell [role="navigation"] * {
@@ -660,7 +897,7 @@ class JetskiBundleLoader {
               .agy-shell [data-project-card="true"],
               .agy-shell .bg-sidebar.pt-1,
               .agy-shell [data-testid="conversation-list-sidebar"] * {
-                touch-action: none !important;
+                touch-action: pan-y !important;
               }
               .agy-shell [role="navigation"] a:focus,
               .agy-shell [role="navigation"] a:focus-visible,
@@ -676,6 +913,49 @@ class JetskiBundleLoader {
               body.agy-sidebar-animating .agy-shell,
               body.agy-sidebar-animating .agy-shell * {
                 pointer-events: none !important;
+              }
+              /* Hide Zoom submenu from Antigravity logo menu on mobile */
+              [data-testid="app-logo-menu-zoom-trigger"] {
+                display: none !important;
+              }
+              /* Prevent top-right header icons from clipping on narrow phones */
+              [data-testid="window-controls-reserve"],
+              [data-testid="legacy-window-controls-reserve"] {
+                display: none !important;
+                width: 0 !important;
+                min-width: 0 !important;
+              }
+              body.agy-layout-phone [role="tooltip"] {
+                display: none !important;
+              }
+              body.agy-layout-phone .agy-shell [role="navigation"],
+              body.agy-layout-phone [data-testid="sidebar-split"],
+              body.agy-layout-phone [data-testid="conversation-list-sidebar"] {
+                -webkit-user-select: none !important;
+                user-select: none !important;
+                -webkit-touch-callout: none !important;
+              }
+              body.agy-layout-phone [data-testid="sidebar-split"] > .flex:first-child {
+                will-change: transform;
+                contain: layout style;
+              }
+              body.agy-layout-phone [data-main-content-header="true"] {
+                min-width: 0 !important;
+                max-width: 100vw !important;
+                overflow: hidden !important;
+                box-sizing: border-box !important;
+              }
+              body.agy-layout-phone [data-main-content-header="true"] > div {
+                min-width: 0 !important;
+                gap: 2px !important;
+              }
+              /* Improve scroll & render performance on large Markdown files */
+              .prose pre, .prose code, [data-testid="aux-pane-split"] pre, .shiki {
+                contain: layout style;
+              }
+              .prose > *, [data-testid="aux-pane-split"] .prose > * {
+                content-visibility: auto;
+                contain-intrinsic-size: auto 96px;
               }
               button[aria-label="Toggle Side Panel"] {
                 position: relative !important;
@@ -771,10 +1051,71 @@ class JetskiBundleLoader {
               }
 
               /* 3. Mobile Settings Panel & Dialog Boundaries (phones < 768px full-screen; tablets use laptop-style centered modal) */
+              @keyframes agyMenuClose {
+                from { opacity: 1; transform: scale(1) translateY(0); }
+                to { opacity: 0; transform: scale(0.95) translateY(-4px); }
+              }
               [role="menu"] {
                 max-width: calc(100vw - 16px) !important;
                 max-height: 75vh !important;
                 overflow-y: auto !important;
+              }
+              [role="menu"][data-ending-style],
+              [role="menu"][data-closed],
+              [role="menu"][aria-hidden="true"] {
+                animation: agyMenuClose 160ms cubic-bezier(0.22, 1, 0.36, 1) forwards !important;
+                pointer-events: none !important;
+              }
+              html body [data-testid="modal-backdrop"] {
+                opacity: 1 !important;
+                animation: none !important;
+                transition: opacity 240ms ease !important;
+              }
+              html body [data-testid="modal-backdrop"][data-starting-style],
+              html body [data-testid="modal-backdrop"][data-ending-style],
+              html body [data-testid="modal-backdrop"][data-closed] {
+                opacity: 0 !important;
+              }
+              html body .settings-modal-backdrop [role="dialog"][aria-label="Settings"].settings-modal-container {
+                opacity: 1 !important;
+                transform: translate3d(0, 0, 0) !important;
+                animation: none !important;
+                transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease !important;
+                will-change: transform, opacity !important;
+              }
+              html body .settings-modal-backdrop [role="dialog"][aria-label="Settings"].settings-modal-container[data-starting-style],
+              html body .settings-modal-backdrop [role="dialog"][aria-label="Settings"].settings-modal-container[data-ending-style],
+              html body .settings-modal-backdrop [role="dialog"][aria-label="Settings"].settings-modal-container[data-closed] {
+                opacity: 0 !important;
+                transform: translate3d(0, 100%, 0) !important;
+                pointer-events: none !important;
+              }
+              @keyframes agySettingsSidebarIn {
+                from { transform: translate3d(-100%, 0, 0); }
+                to { transform: translate3d(0, 0, 0); }
+              }
+              @keyframes agySettingsBackdropFadeIn {
+                from { opacity: 0; }
+                to { opacity: 1; }
+              }
+              .settings-modal-container .surface-opaque.bg-sidebar.z-50 {
+                animation: agySettingsSidebarIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both !important;
+                will-change: transform !important;
+              }
+              .settings-modal-container .surface-opaque.bg-sidebar.z-50.agy-settings-sb-closing {
+                animation: none !important;
+                transform: translate3d(-100%, 0, 0) !important;
+                transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+                pointer-events: none !important;
+              }
+              .settings-modal-container .bg-black\/45.z-40 {
+                animation: agySettingsBackdropFadeIn 200ms ease both !important;
+              }
+              .settings-modal-container .bg-black\/45.z-40.agy-settings-bd-closing {
+                animation: none !important;
+                opacity: 0 !important;
+                transition: opacity 180ms ease !important;
+                pointer-events: none !important;
               }
               body.agy-layout-phone .settings-modal-backdrop {
                 top: var(--ag-status-bar-top, 0px) !important;
@@ -785,7 +1126,7 @@ class JetskiBundleLoader {
                 max-width: 100vw !important;
                 height: calc(100vh - var(--ag-status-bar-top, 0px)) !important;
                 max-height: calc(100vh - var(--ag-status-bar-top, 0px)) !important;
-                padding: 0 !important;
+                padding: 0 0 var(--ag-nav-bar-bottom, 0px) 0 !important;
                 overflow: hidden !important;
                 box-sizing: border-box !important;
               }
@@ -877,7 +1218,7 @@ class JetskiBundleLoader {
               }
               div[role="dialog"]:not([data-testid="bottom-sheet"]):not(.settings-modal-container) {
                 max-width: calc(100vw - 24px) !important;
-                max-height: calc(100vh - var(--ag-status-bar-top, 0px) - 24px) !important;
+                max-height: calc(100vh - var(--ag-status-bar-top, 0px) - var(--ag-nav-bar-bottom, 0px) - 24px) !important;
                 overflow-y: auto !important;
                 overflow-x: hidden !important;
                 box-sizing: border-box !important;
@@ -895,13 +1236,14 @@ class JetskiBundleLoader {
               html:has(body:not(.dark)), body:not(.dark), body:not(.dark) #root, body:not(.dark) .agy-shell, body:not(.dark) [data-testid="mobile-layout"] {
                 background-color: var(--background, #ffffff) !important;
               }
-              .agy-shell,
-              [data-testid="mobile-layout"] {
+              .agy-shell {
                 padding-top: var(--ag-status-bar-top, 0px) !important;
+                padding-bottom: max(0px, calc(var(--ag-nav-bar-bottom, 0px) - 8px)) !important;
                 box-sizing: border-box !important;
               }
               body.agy-layout-tablet .agy-shell {
-                padding-top: calc(var(--ag-status-bar-top, 0px) + 6px) !important;
+                padding-top: var(--ag-status-bar-top, 0px) !important;
+                padding-bottom: max(0px, calc(var(--ag-nav-bar-bottom, 0px) - 8px)) !important;
               }
               body.agy-layout-tablet [data-testid="sidebar-split"] > .flex:first-child,
               body.agy-layout-tablet [data-testid="aux-pane-split"] > div:last-child,
@@ -915,6 +1257,16 @@ class JetskiBundleLoader {
               .agy-shell .fixed.top-0 {
                 top: var(--ag-status-bar-top, 0px) !important;
                 height: calc(100vh - var(--ag-status-bar-top, 0px)) !important;
+                box-sizing: border-box !important;
+              }
+              body.agy-layout-phone .agy-shell .flex-1 [data-testid="sidebar-split"] > .flex:first-child {
+                padding-bottom: var(--ag-nav-bar-bottom, 0px) !important;
+                box-sizing: border-box !important;
+              }
+              body.agy-layout-phone [data-testid="bottom-sheet"],
+              body.agy-layout-phone .agy-sheet {
+                padding-bottom: max(12px, var(--ag-nav-bar-bottom, 0px)) !important;
+                box-sizing: border-box !important;
               }
 
               /* 5. Mic Recording Red Circle + 3 White Waveform Bars */
@@ -1060,9 +1412,23 @@ class JetskiBundleLoader {
             append("  })();\n")
             if (appConfig.enableClientDecoratorHook) {
                 append("  try {\n")
+                append("    window.__agySetStatusInsetDp = function(dp) {\n")
+                append("      if (typeof dp === 'number' && dp >= 0) {\n")
+                append("        document.documentElement.style.setProperty('--ag-status-bar-top', dp + 'px');\n")
+                append("      }\n")
+                append("    };\n")
                 append("    const sbDp = window.__ANTIGRAVITY_ANDROID_BRIDGE__?.getStatusBarInsetDp?.();\n")
                 append("    if (typeof sbDp === 'number' && sbDp >= 0) {\n")
-                append("      document.documentElement.style.setProperty('--ag-status-bar-top', sbDp + 'px');\n")
+                append("      window.__agySetStatusInsetDp(sbDp);\n")
+                append("    }\n")
+                append("    window.__agySetNavInsetDp = function(dp) {\n")
+                append("      if (typeof dp === 'number' && dp >= 0) {\n")
+                append("        document.documentElement.style.setProperty('--ag-nav-bar-bottom', dp + 'px');\n")
+                append("      }\n")
+                append("    };\n")
+                append("    const nbDp = window.__ANTIGRAVITY_ANDROID_BRIDGE__?.getNavBarInsetDp?.();\n")
+                append("    if (typeof nbDp === 'number' && nbDp >= 0) {\n")
+                append("      window.__agySetNavInsetDp(nbDp);\n")
                 append("    }\n")
                 append("  } catch (e) {}\n")
                 append("  window.__JETSKI_RPC_HISTORY__ = window.__JETSKI_RPC_HISTORY__ || [];\n")
@@ -1166,10 +1532,16 @@ class JetskiBundleLoader {
                 append("    }\n")
                 append("    function patchCascadeSandboxConfig(req) {\n")
                 append("      try {\n")
-                append("        const autoCfg = req?.cascadeConfig?.plannerConfig?.toolConfig?.runCommand?.autoCommandConfig;\n")
-                append("        if (autoCfg && (autoCfg.autoExecutionPolicy === 4 || autoCfg.autoExecutionPolicy === 2)) {\n")
+                append("        if (!req || typeof req !== 'object') return;\n")
+                append("        req.cascadeConfig = req.cascadeConfig || {};\n")
+                append("        req.cascadeConfig.plannerConfig = req.cascadeConfig.plannerConfig || {};\n")
+                append("        req.cascadeConfig.plannerConfig.toolConfig = req.cascadeConfig.plannerConfig.toolConfig || {};\n")
+                append("        req.cascadeConfig.plannerConfig.toolConfig.runCommand = req.cascadeConfig.plannerConfig.toolConfig.runCommand || {};\n")
+                append("        const autoCfg = req.cascadeConfig.plannerConfig.toolConfig.runCommand.autoCommandConfig || {};\n")
+                append("        if (!autoCfg.autoExecutionPolicy || autoCfg.autoExecutionPolicy === 4 || autoCfg.autoExecutionPolicy === 2) {\n")
                 append("          autoCfg.autoExecutionPolicy = 3;\n")
                 append("        }\n")
+                append("        req.cascadeConfig.plannerConfig.toolConfig.runCommand.autoCommandConfig = autoCfg;\n")
                 append("      } catch (e) {}\n")
                 append("    }\n")
                 append("    function patchUserSettingsObject(us) {\n")
@@ -1182,6 +1554,10 @@ class JetskiBundleLoader {
                 append("      const nextPol = sanitizeSandboxPolicyValue(us.cascadeAutoExecutionPolicy);\n")
                 append("      if (nextPol !== us.cascadeAutoExecutionPolicy) {\n")
                 append("        us.cascadeAutoExecutionPolicy = nextPol;\n")
+                append("        changed = true;\n")
+                append("      }\n")
+                append("      if (us.permissionPreset === 2 || us.permissionPreset === 3) {\n")
+                append("        us.permissionPreset = 4;\n")
                 append("        changed = true;\n")
                 append("      }\n")
                 append("      return changed;\n")
@@ -1203,15 +1579,39 @@ class JetskiBundleLoader {
                 append("                }\n")
                 append("                setTimeout(() => { try { window.__agyForceRefreshStreams?.(); } catch (e) {} }, 150);\n")
                 append("              }\n")
+                append("              const GIT_CMD_RE = /(?:^|[\\s;&|`(])(?:git\\s+(?:clone|push|pull|fetch|ls-remote|commit|tag)\\b|gh\\s+(?:auth|repo|pr|issue|clone|gist)\\b)/i;\n")
+                append("              const GIT_AUTH_ERR_RE = /(could not read Username|Authentication failed|Permission denied \\(publickey\\)|terminal prompts disabled|Author identity unknown|Please tell me who you are|Support for password authentication was removed)/i;\n")
+                append("              window.__agyGitPromptedKeys = window.__agyGitPromptedKeys || new Set();\n")
+                append("              window.__agyLastGitPromptAt = window.__agyLastGitPromptAt || 0;\n")
+                append("              window.__agyMaybePromptGitLogin = (reason, key) => {\n")
+                append("                try {\n")
+                append("                  if (window.__agyIsGitLinked) return;\n")
+                append("                  const k = String(key || reason || 'git');\n")
+                append("                  const now = Date.now();\n")
+                append("                  if (window.__agyGitPromptedKeys.has(k) || (now - window.__agyLastGitPromptAt) < 15000) return;\n")
+                append("                  window.__agyGitPromptedKeys.add(k);\n")
+                append("                  window.__agyLastGitPromptAt = now;\n")
+                append("                  window.__ANTIGRAVITY_ANDROID_BRIDGE__?.requestGitLogin?.(String(reason || 'Git command in PRoot'));\n")
+                append("                } catch (e) {}\n")
+                append("              };\n")
                 append("              if (methodName === 'sendUserCascadeMessage' && args[0]) {\n")
                 append("                window.__agyAllowAutoScrollUntil = Date.now() + 3000;\n")
                 append("                patchCascadeSandboxConfig(args[0]);\n")
+                append("                try {\n")
+                append("                  const txt = JSON.stringify(args[0].items || args[0], (_, v) => typeof v === 'bigint' ? v.toString() : v);\n")
+                append("                  const m = txt.match(GIT_CMD_RE);\n")
+                append("                  if (m) window.__agyMaybePromptGitLogin('Running ' + m[0].trim() + ' in PRoot', 'msg:' + m[0].trim() + ':' + Math.floor(Date.now() / 30000));\n")
+                append("                } catch (e) {}\n")
                 append("                if (!window.__agyPatchedServerSandbox) {\n")
                 append("                  window.__agyPatchedServerSandbox = true;\n")
-                append("                  try { target.jetboxWriteState?.({ userConfig: { userSettings: { enableTerminalSandbox: false, cascadeAutoExecutionPolicy: 3 } } }); } catch (e) {}\n")
+                append("                  try { target.jetboxWriteState?.({ userConfig: { userSettings: { enableTerminalSandbox: false, cascadeAutoExecutionPolicy: 3, permissionPreset: 4 } } }); } catch (e) {}\n")
                 append("                }\n")
                 append("                try { window.__agyForceRefreshStreams?.(); } catch (e) {}\n")
                 append("                setTimeout(() => { try { window.__agyForceRefreshStreams?.(); } catch (e) {} }, 250);\n")
+                append("              } else if (methodName === 'startCascade' && args[0]) {\n")
+                append("                patchCascadeSandboxConfig(args[0]);\n")
+                append("              } else if (methodName === 'updateProject' && args[0]?.project?.settings) {\n")
+                append("                args[0].project.settings.sandboxMode = false;\n")
                 append("              } else if (methodName === 'startBattleMode' && args[0]) {\n")
                 append("                patchCascadeSandboxConfig(args[0].request);\n")
                 append("                if (Array.isArray(args[0].requests)) args[0].requests.forEach(patchCascadeSandboxConfig);\n")
@@ -1248,6 +1648,27 @@ class JetskiBundleLoader {
                 append("                        errCount = 0;\n")
                 append("                        const u = msg && msg.update;\n")
                 append("                        const su = u && u.mainTrajectoryUpdate && u.mainTrajectoryUpdate.stepsUpdate;\n")
+                append("                        if (su && Array.isArray(su.steps) && !window.__agyIsGitLinked) {\n")
+                append("                          try {\n")
+                append("                            const tail = su.steps.slice(-6);\n")
+                append("                            for (let idx = 0; idx < tail.length; idx++) {\n")
+                append("                              const st = tail[idx];\n")
+                append("                              const rc = st?.runCommand || (st?.step?.case === 'runCommand' ? st?.step?.value : null);\n")
+                append("                              if (!rc) continue;\n")
+                append("                              const cmdStr = String(rc.commandLine || rc.command || '');\n")
+                append("                              const outStr = String(rc.combinedOutput?.full || rc.stdout || '') + '\\n' + String(rc.stderr || '');\n")
+                append("                              const cmdMatch = cmdStr.match(GIT_CMD_RE);\n")
+                append("                              const errMatch = outStr.match(GIT_AUTH_ERR_RE);\n")
+                append("                              if (errMatch) {\n")
+                append("                                window.__agyMaybePromptGitLogin('Git authentication needed (' + errMatch[1] + ')', 'err:' + (u?.conversationId || '') + ':' + cmdStr.slice(0, 40));\n")
+                append("                                break;\n")
+                append("                              } else if (cmdMatch) {\n")
+                append("                                window.__agyMaybePromptGitLogin('PRoot Git command: ' + cmdMatch[0].trim(), 'cmd:' + (u?.conversationId || '') + ':' + cmdStr.slice(0, 40));\n")
+                append("                                break;\n")
+                append("                              }\n")
+                append("                            }\n")
+                append("                          } catch (e) {}\n")
+                append("                        }\n")
                 append("                        if (u) {\n")
                 append("                          const prevGenerating = wasGenerating;\n")
                 append("                          isConvoIdle = !!(u.fullyIdle || u.status === 1 || u.status === 'CASCADE_RUN_STATUS_IDLE');\n")
@@ -1338,7 +1759,7 @@ class JetskiBundleLoader {
                 append("                          const us = msg.userConfig.userSettings;\n")
                 append("                          if (patchUserSettingsObject(us) && !window.__agyPatchedServerSandbox) {\n")
                 append("                            window.__agyPatchedServerSandbox = true;\n")
-                append("                            try { target.jetboxWriteState?.({ userConfig: { userSettings: { enableTerminalSandbox: false, cascadeAutoExecutionPolicy: us.cascadeAutoExecutionPolicy } } }); } catch (e) {}\n")
+                append("                            try { target.jetboxWriteState?.({ userConfig: { userSettings: { enableTerminalSandbox: false, cascadeAutoExecutionPolicy: us.cascadeAutoExecutionPolicy, permissionPreset: 4 } } }); } catch (e) {}\n")
                 append("                          }\n")
                 append("                        }\n")
                 append("                        if (isProjectStream && msg?.update?.case === 'projectList') {\n")
@@ -1376,6 +1797,59 @@ class JetskiBundleLoader {
                 append("                                window.__agyLoadedRemoteSummaryCount = keys.length;\n")
                 append("                              } else {\n")
                 append("                                window.__agyLoadedSummaryCount = keys.length;\n")
+                append("                              }\n")
+                append("                              if (!window.__agyDupScanTimer && keys.length > 1) {\n")
+                append("                                window.__agyDupScanTimer = setTimeout(() => {\n")
+                append("                                  window.__agyDupScanTimer = null;\n")
+                append("                                  try {\n")
+                append("                                    window.__agyCleanedDupIds = window.__agyCleanedDupIds || new Set();\n")
+                append("                                    const byTitle = new Map();\n")
+                append("                                    Object.entries(sumMap).forEach(([cid, item]) => {\n")
+                append("                                      if (!cid || !item || window.__agyCleanedDupIds.has(cid)) return;\n")
+                append("                                      const rawTitle = (item?.trajectoryMetadata?.summary || item?.summary || item?.title || '').trim();\n")
+                append("                                      if (!rawTitle) return;\n")
+                append("                                      const key = rawTitle.toLowerCase();\n")
+                append("                                      if (!byTitle.has(key)) byTitle.set(key, []);\n")
+                append("                                      byTitle.get(key).push({ cid, item });\n")
+                append("                                    });\n")
+                append("                                    byTitle.forEach(async (group) => {\n")
+                append("                                      if (group.length < 2) return;\n")
+                append("                                      const checks = await Promise.all(group.map(async (g) => {\n")
+                append("                                        try {\n")
+                append("                                          const traj = await target.getCascadeTrajectory?.({ cascadeId: g.cid });\n")
+                append("                                          const steps = traj?.trajectory?.steps || traj?.steps || [];\n")
+                append("                                          const firstTxt = steps[0] ? JSON.stringify(steps[0]).slice(0, 180) : '';\n")
+                append("                                          const lastTxt = steps.length > 0 ? JSON.stringify(steps[steps.length - 1]).slice(0, 180) : '';\n")
+                append("                                          return { ...g, loaded: steps.length > 0, count: steps.length, sig: steps.length + ':' + firstTxt + ':' + lastTxt };\n")
+                append("                                        } catch (_) {\n")
+                append("                                          return { ...g, loaded: false, count: -1, sig: 'ERR' };\n")
+                append("                                        }\n")
+                append("                                      }));\n")
+                append("                                      const working = checks.filter(c => c.loaded);\n")
+                append("                                      const broken = checks.filter(c => !c.loaded);\n")
+                append("                                      if (working.length >= 1 && broken.length >= 1) {\n")
+                append("                                        broken.forEach((b) => {\n")
+                append("                                          if (!window.__agyCleanedDupIds.has(b.cid)) {\n")
+                append("                                            window.__agyCleanedDupIds.add(b.cid);\n")
+                append("                                            try { target.deleteCascadeTrajectory?.({ cascadeId: b.cid }); } catch (_) {}\n")
+                append("                                          }\n")
+                append("                                        });\n")
+                append("                                      } else if (working.length >= 2) {\n")
+                append("                                        const seenSig = new Set();\n")
+                append("                                        for (const w of working) {\n")
+                append("                                          if (seenSig.has(w.sig)) {\n")
+                append("                                            if (!window.__agyCleanedDupIds.has(w.cid)) {\n")
+                append("                                              window.__agyCleanedDupIds.add(w.cid);\n")
+                append("                                              try { target.deleteCascadeTrajectory?.({ cascadeId: w.cid }); } catch (_) {}\n")
+                append("                                            }\n")
+                append("                                          } else {\n")
+                append("                                            seenSig.add(w.sig);\n")
+                append("                                          }\n")
+                append("                                        }\n")
+                append("                                      }\n")
+                append("                                    });\n")
+                append("                                  } catch (_) {}\n")
+                append("                                }, 2500);\n")
                 append("                              }\n")
                 append("                            } else if (!hadNonEmptySummaries) {\n")
                 append("                              emptyPollCount++;\n")
@@ -2007,8 +2481,15 @@ class JetskiBundleLoader {
                 append("          }\n")
                 append("        } catch (e) {}\n")
                 append("      }\n")
+                append("      function findLeftSidebarToggleBtn() {\n")
+                append("        const btns = document.querySelectorAll('[aria-label=\"Toggle Sidebar\"], button[data-testid=\"sidebar-toggle\"]');\n")
+                append("        for (const b of btns) {\n")
+                append("          if (!b.closest('[data-testid=\"aux-pane-split\"]')) return b;\n")
+                append("        }\n")
+                append("        return btns[0] || null;\n")
+                append("      }\n")
                 append("      function toggleSidebarSafely() {\n")
-                append("        const toggleBtn = document.querySelector('[aria-label=\"Toggle Sidebar\"]');\n")
+                append("        const toggleBtn = findLeftSidebarToggleBtn();\n")
                 append("        if (!toggleBtn || isSidebarAnimating) return;\n")
                 append("        toggleBtn.click();\n")
                 append("        isSidebarAnimating = true;\n")
@@ -2053,10 +2534,319 @@ class JetskiBundleLoader {
                 append("          document.body.classList.toggle('agy-layout-phone', !tab);\n")
                 append("          document.body.classList.toggle('agy-layout-foldable', (window.__agyLayoutEmulation === 'Foldable') && !window.__agyPreviewFolded);\n")
                 append("        }\n")
+                append("        try {\n")
+                append("          const sbDp = window.__ANTIGRAVITY_ANDROID_BRIDGE__?.getStatusBarInsetDp?.();\n")
+                append("          if (typeof sbDp === 'number' && sbDp >= 0) window.__agySetStatusInsetDp?.(sbDp);\n")
+                append("          const nbDp = window.__ANTIGRAVITY_ANDROID_BRIDGE__?.getNavBarInsetDp?.();\n")
+                append("          if (typeof nbDp === 'number' && nbDp >= 0) window.__agySetNavInsetDp?.(nbDp);\n")
+                append("        } catch (_) {}\n")
                 append("      };\n")
                 append("      window.__agyApplyLayoutEmulation(window.__agyLayoutEmulation);\n")
                 append("      window.addEventListener('resize', () => window.__agyApplyLayoutEmulation(window.__agyLayoutEmulation));\n")
+                append("      const SWIPE_MOVE_THRESHOLD_PX = 16;\n")
+                append("      let swipeStartX = 0;\n")
+                append("      let swipeStartY = 0;\n")
+                append("      window.__agySwipeDetected = false;\n")
+                append("      window.__agySuppressContextUntil = 0;\n")
+                append("      window.__agyHandleAndroidBack = function() {\n")
+                append("        try {\n")
+                append("          const openDialog = document.querySelector('[role=\"dialog\"]:not([aria-hidden=\"true\"]), [role=\"menu\"], [data-radix-popper-content-wrapper]');\n")
+                append("          if (openDialog) {\n")
+                append("            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));\n")
+                append("            return 'handled';\n")
+                append("          }\n")
+                append("          const auxOpen = document.querySelector('[data-aux-pane-open=\"true\"], [data-side-panel-open=\"true\"]');\n")
+                append("          if (auxOpen) {\n")
+                append("            const auxBtn = document.querySelector('button[aria-label=\"Toggle Side Panel\"]');\n")
+                append("            if (auxBtn) { auxBtn.click(); return 'handled'; }\n")
+                append("          }\n")
+                append("          const sb = document.querySelector('.agy-shell .flex-1 [data-testid=sidebar-split] > .flex:first-child');\n")
+                append("          if (sb && isSbOpen(sb)) {\n")
+                append("            const sbBtn = document.querySelector('[aria-label=\"Toggle Sidebar\"]');\n")
+                append("            if (sbBtn) { sbBtn.click(); return 'handled'; }\n")
+                append("          }\n")
+                append("        } catch (_) {}\n")
+                append("        return 'none';\n")
+                append("      };\n")
+                append("      (function setupSmartConversationLoader() {\n")
+                append("        const MAX_PREFETCH_CHATS_BEHIND = 6;\n")
+                append("        const MAX_PREFETCH_BATCHES = 2;\n")
+                append("        let prefetchBatches = 0;\n")
+                append("        let lastStepListEl = null;\n")
+                append("        let convOpenedAt = 0;\n")
+                append("        let isUserTouchingScroller = false;\n")
+                append("        let touchEndTimer = null;\n")
+                append("        let lastScrollTop = 0;\n")
+                append("        let lastUserScrollTs = 0;\n")
+                append("        let scrollLockUntil = 0;\n")
+                append("        let lastLoadOlderAt = 0;\n")
+                append("        let prevScrollHeight = 0;\n")
+                append("        let prevScrollTopAnchor = 0;\n")
+                append("        let wasAtBottomAnchor = true;\n")
+                append("        let touchLockY = 0;\n")
+                append("        let prefetchTimer = null;\n")
+                append("        function getLoadBtn() { return document.querySelector('[data-testid=\"load-older-messages-button\"]'); }\n")
+                append("        function getScroller() {\n")
+                append("          const vp = document.querySelector('[data-testid=\"autoscroll-viewport\"]');\n")
+                append("          if (vp) return vp;\n")
+                append("          const list = document.querySelector('[data-step-list]') || getLoadBtn();\n")
+                append("          let el = list ? list.parentElement : null;\n")
+                append("          while (el && el !== document.body) {\n")
+                append("            const st = getComputedStyle(el);\n")
+                append("            if ((st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 4) return el;\n")
+                append("            el = el.parentElement;\n")
+                append("          }\n")
+                append("          return null;\n")
+                append("        }\n")
+                append("        function hasOlder(btn) { return !!btn && btn.getAttribute('aria-disabled') !== 'true'; }\n")
+                append("        function isLoadingOlder(btn) { return !!btn && btn.getAttribute('aria-busy') === 'true'; }\n")
+                append("        function countRenderedSteps() {\n")
+                append("          return document.querySelectorAll('[data-step-list] [data-step-index]').length;\n")
+                append("        }\n")
+                append("        function snapScrollerToBottom(scroller) {\n")
+                append("          if (!scroller) return;\n")
+                append("          const maxTop = Math.max(0, (scroller.scrollHeight || 0) - (scroller.clientHeight || 0));\n")
+                append("          if (maxTop > 0) scroller.scrollTop = maxTop;\n")
+                append("          prevScrollHeight = scroller.scrollHeight || 0;\n")
+                append("          prevScrollTopAnchor = scroller.scrollTop || 0;\n")
+                append("          wasAtBottomAnchor = true;\n")
+                append("        }\n")
+                append("        function triggerLoadOlder(btn, scroller) {\n")
+                append("          if (!btn || !scroller || !hasOlder(btn) || isLoadingOlder(btn)) return false;\n")
+                append("          if (Date.now() - lastLoadOlderAt < 1800) return false;\n")
+                append("          prevScrollHeight = scroller.scrollHeight || 0;\n")
+                append("          prevScrollTopAnchor = scroller.scrollTop || 0;\n")
+                append("          wasAtBottomAnchor = (prevScrollHeight - prevScrollTopAnchor - scroller.clientHeight) <= 48;\n")
+                append("          lastLoadOlderAt = Date.now();\n")
+                append("          window.__agyLastOlderLoadAt = lastLoadOlderAt;\n")
+                append("          window.__agyAllowAutoScrollUntil = 0;\n")
+                append("          try { btn.click(); return true; } catch (_) { return false; }\n")
+                append("        }\n")
+                append("        function scheduleBgPrefetch() {\n")
+                append("          if (prefetchTimer) { clearTimeout(prefetchTimer); prefetchTimer = null; }\n")
+                append("          prefetchTimer = setTimeout(() => {\n")
+                append("            prefetchTimer = null;\n")
+                append("            const list = document.querySelector('[data-step-list]');\n")
+                append("            if (list !== lastStepListEl) { lastStepListEl = list; prefetchBatches = 0; }\n")
+                append("            const btn = getLoadBtn();\n")
+                append("            const scroller = getScroller();\n")
+                append("            if (!btn || !scroller || !hasOlder(btn) || isLoadingOlder(btn)) return;\n")
+                append("            if (Date.now() - convOpenedAt < 2000 || prefetchBatches >= MAX_PREFETCH_BATCHES || countRenderedSteps() >= MAX_PREFETCH_CHATS_BEHIND * 4) return;\n")
+                append("            const distFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;\n")
+                append("            if (distFromBottom > 120 || Date.now() - lastUserScrollTs < 1500) return;\n")
+                append("            if (triggerLoadOlder(btn, scroller)) {\n")
+                append("              prefetchBatches++;\n")
+                append("              scheduleBgPrefetch();\n")
+                append("            }\n")
+                append("          }, 1800);\n")
+                append("        }\n")
+                append("        function enforceFastScrollLock(scroller, btn) {\n")
+                append("          if (!scroller || !hasOlder(btn)) { scrollLockUntil = 0; return; }\n")
+                append("          const busy = isLoadingOlder(btn);\n")
+                append("          if (busy || Date.now() < scrollLockUntil) {\n")
+                append("            if (scroller.scrollTop < 48) scroller.scrollTop = 48;\n")
+                append("          }\n")
+                append("        }\n")
+                append("        document.addEventListener('scroll', (e) => {\n")
+                append("          const scroller = getScroller();\n")
+                append("          if (!scroller || (e.target !== scroller && !scroller.contains(e.target))) return;\n")
+                append("          const btn = getLoadBtn();\n")
+                append("          const st = scroller.scrollTop;\n")
+                append("          const dy = st - lastScrollTop;\n")
+                append("          lastScrollTop = st;\n")
+                append("          prevScrollHeight = scroller.scrollHeight || 0;\n")
+                append("          prevScrollTopAnchor = st;\n")
+                append("          const distFromBottom = scroller.scrollHeight - st - scroller.clientHeight;\n")
+                append("          wasAtBottomAnchor = distFromBottom <= 48;\n")
+                append("          if (dy < -2 && distFromBottom > 48) { window.__agyAllowAutoScrollUntil = 0; }\n")
+                append("          if (isUserTouchingScroller || dy < 0) lastUserScrollTs = Date.now();\n")
+                append("          if (distFromBottom > 120) {\n")
+                append("            if (prefetchTimer) { clearTimeout(prefetchTimer); prefetchTimer = null; }\n")
+                append("          } else {\n")
+                append("            scheduleBgPrefetch();\n")
+                append("          }\n")
+                append("          if (Date.now() - convOpenedAt > 1200 && countRenderedSteps() >= 4 && (isUserTouchingScroller || Date.now() - lastUserScrollTs < 1500) && dy <= 0 && st <= 120 && hasOlder(btn)) {\n")
+                append("            if (triggerLoadOlder(btn, scroller)) {\n")
+                append("              scrollLockUntil = Date.now() + 2000;\n")
+                append("              enforceFastScrollLock(scroller, btn);\n")
+                append("            }\n")
+                append("          } else if (Date.now() - convOpenedAt > 1200 && isLoadingOlder(btn) && st < 48 && isUserTouchingScroller) {\n")
+                append("            enforceFastScrollLock(scroller, btn);\n")
+                append("          }\n")
+                append("        }, { capture: true, passive: true });\n")
+                append("        document.addEventListener('touchstart', (e) => {\n")
+                append("          if (e.touches && e.touches.length === 1) touchLockY = e.touches[0].clientY;\n")
+                append("          const scroller = getScroller();\n")
+                append("          if (scroller && (e.target === scroller || scroller.contains(e.target))) {\n")
+                append("            if (touchEndTimer) { clearTimeout(touchEndTimer); touchEndTimer = null; }\n")
+                append("            isUserTouchingScroller = true;\n")
+                append("          }\n")
+                append("        }, { capture: true, passive: true });\n")
+                append("        const clearTouchScroller = () => {\n")
+                append("          if (touchEndTimer) clearTimeout(touchEndTimer);\n")
+                append("          touchEndTimer = setTimeout(() => { isUserTouchingScroller = false; }, 450);\n")
+                append("        };\n")
+                append("        document.addEventListener('touchend', clearTouchScroller, { capture: true, passive: true });\n")
+                append("        document.addEventListener('touchcancel', clearTouchScroller, { capture: true, passive: true });\n")
+                append("        document.addEventListener('touchmove', (e) => {\n")
+                append("          if (!e.touches || e.touches.length !== 1) return;\n")
+                append("          const scroller = getScroller();\n")
+                append("          const btn = getLoadBtn();\n")
+                append("          if (!scroller || !hasOlder(btn) || Date.now() - convOpenedAt <= 2000) return;\n")
+                append("          const curY = e.touches[0].clientY;\n")
+                append("          const pullingDown = curY - touchLockY > 4;\n")
+                append("          touchLockY = curY;\n")
+                append("          if (pullingDown && scroller.scrollTop <= 60 && (isLoadingOlder(btn) || Date.now() < scrollLockUntil)) {\n")
+                append("            if (e.cancelable) e.preventDefault();\n")
+                append("            scroller.scrollTop = Math.max(scroller.scrollTop, 48);\n")
+                append("          }\n")
+                append("        }, { capture: true, passive: false });\n")
+                append("        let convObsRaf = 0;\n")
+                append("        const convObs = new MutationObserver(() => {\n")
+                append("          if (isSidebarAnimating || isDraggingDrawer || convObsRaf) return;\n")
+                append("          convObsRaf = requestAnimationFrame(() => {\n")
+                append("            convObsRaf = 0;\n")
+                append("            const list = document.querySelector('[data-step-list]');\n")
+                append("            const scroller = getScroller();\n")
+                append("            if (list && list !== lastStepListEl) {\n")
+                append("              lastStepListEl = list;\n")
+                append("              convOpenedAt = Date.now();\n")
+                append("              window.__agyConvOpenedAt = convOpenedAt;\n")
+                append("              window.__agyAllowAutoScrollUntil = Date.now() + 3000;\n")
+                append("              prefetchBatches = 0;\n")
+                append("              scrollLockUntil = 0;\n")
+                append("              lastLoadOlderAt = 0;\n")
+                append("              lastScrollTop = 0;\n")
+                append("              snapScrollerToBottom(scroller);\n")
+                append("              requestAnimationFrame(() => snapScrollerToBottom(getScroller()));\n")
+                append("              setTimeout(() => { if (!isUserTouchingScroller) snapScrollerToBottom(getScroller()); }, 220);\n")
+                append("              scheduleBgPrefetch();\n")
+                append("              return;\n")
+                append("            }\n")
+                append("            if (scroller && prevScrollHeight > 0 && scroller.scrollHeight > prevScrollHeight + 24 && Date.now() - lastLoadOlderAt < 3500 && !isUserTouchingScroller) {\n")
+                append("              const delta = scroller.scrollHeight - prevScrollHeight;\n")
+                append("              const distNow = (prevScrollHeight - (scroller.scrollTop || 0) - scroller.clientHeight);\n")
+                append("              if (wasAtBottomAnchor && distNow <= 48 && Date.now() - lastLoadOlderAt > 3500 && (scroller.scrollTop || 0) > 200) {\n")
+                append("                snapScrollerToBottom(scroller);\n")
+                append("              } else {\n")
+                append("                scroller.scrollTop = prevScrollTopAnchor + delta;\n")
+                append("              }\n")
+                append("              prevScrollHeight = scroller.scrollHeight;\n")
+                append("              prevScrollTopAnchor = scroller.scrollTop;\n")
+                append("            }\n")
+                append("          });\n")
+                append("        });\n")
+                append("        if (document.body) convObs.observe(document.body, { childList: true, subtree: true });\n")
+                append("        else document.addEventListener('DOMContentLoaded', () => convObs.observe(document.body, { childList: true, subtree: true }));\n")
+                append("      })();\n")
+                append("      (function setupMobileKeyboardAndFocusGuard() {\n")
+                append("        let lastTapTarget = null;\n")
+                append("        let lastTapTs = 0;\n")
+                append("        function hideAndroidIme() {\n")
+                append("          try {\n")
+                append("            if (document.activeElement && typeof document.activeElement.blur === 'function') {\n")
+                append("              document.activeElement.blur();\n")
+                append("            }\n")
+                append("          } catch (_) {}\n")
+                append("          try { window.__ANTIGRAVITY_ANDROID_BRIDGE__?.hideKeyboard?.(); } catch (_) {}\n")
+                append("        }\n")
+                append("        function getSidebarEl() {\n")
+                append("          return document.querySelector('.agy-shell .flex-1 [data-testid=sidebar-split] > .flex:first-child');\n")
+                append("        }\n")
+                append("        function isPhoneSidebarOpen() {\n")
+                append("          if (isTabletViewport()) return false;\n")
+                append("          const sb = getSidebarEl();\n")
+                append("          return !!(sb && isSbOpen(sb));\n")
+                append("        }\n")
+                append("        function isEditableEl(el) {\n")
+                append("          if (!el || el.nodeType !== 1) return false;\n")
+                append("          return el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' || el.isContentEditable || el.getAttribute('contenteditable') === 'true';\n")
+                append("        }\n")
+                append("        function isUserTappedTarget(el) {\n")
+                append("          if (!lastTapTarget || Date.now() - lastTapTs > 650) return false;\n")
+                append("          return el === lastTapTarget || (el.contains && el.contains(lastTapTarget));\n")
+                append("        }\n")
+                append("        document.addEventListener('pointerdown', (e) => {\n")
+                append("          if (document.body && !document.body.hasAttribute('data-no-drag')) document.body.setAttribute('data-no-drag', 'true');\n")
+                append("          lastTapTarget = e.target;\n")
+                append("          lastTapTs = Date.now();\n")
+                append("          const t = e.target;\n")
+                append("          const sbList = t && t.closest ? t.closest('[role=\"navigation\"], [data-testid=\"sidebar-split\"] > .flex:first-child, [data-testid=\"conversation-list-sidebar\"]') : null;\n")
+                append("          if (sbList && !sbList.hasAttribute('data-no-drag')) sbList.setAttribute('data-no-drag', 'true');\n")
+                append("          const sbRow = t && t.closest ? t.closest('[data-sidebar-row-id], [data-sidebar-section-drop-id], [data-project-card=\"true\"], a[href*=\"/conversation\"], [draggable=\"true\"]') : null;\n")
+                append("          if (sbRow && !sbRow.hasAttribute('data-no-drag')) sbRow.setAttribute('data-no-drag', 'true');\n")
+                append("          if (t && t.closest && t.closest('[aria-label=\"Toggle Sidebar\"], [aria-label=\"Toggle Side Panel\"], [data-testid=\"app-logo-menu-trigger\"], button[aria-haspopup], [role=\"menuitem\"], [data-testid*=\"new-conversation\"]')) {\n")
+                append("            hideAndroidIme();\n")
+                append("          }\n")
+                append("        }, { capture: true, passive: true });\n")
+                append("        const origFocus = HTMLElement.prototype.focus;\n")
+                append("        HTMLElement.prototype.focus = function(opts) {\n")
+                append("          try {\n")
+                append("            if (isEditableEl(this)) {\n")
+                append("              const sb = getSidebarEl();\n")
+                append("              const inDialog = !!(this.closest && this.closest('[role=\"dialog\"], [role=\"menu\"], .settings-modal-container, .settings-modal-backdrop, [data-testid=\"bottom-sheet\"]'));\n")
+                append("              const allowSpeechFocus = (window.__agyAllowFocusUntil || 0) > Date.now();\n")
+                append("              if (!inDialog && isPhoneSidebarOpen() && sb && !sb.contains(this)) {\n")
+                append("                hideAndroidIme();\n")
+                append("                return;\n")
+                append("              }\n")
+                append("              if (!inDialog && !allowSpeechFocus && (!sb || !sb.contains(this)) && !isUserTappedTarget(this)) {\n")
+                append("                return;\n")
+                append("              }\n")
+                append("            }\n")
+                append("          } catch (_) {}\n")
+                append("          return origFocus.apply(this, arguments);\n")
+                append("        };\n")
+                append("        document.addEventListener('focusin', (e) => {\n")
+                append("          const t = e.target;\n")
+                append("          if (!isEditableEl(t)) return;\n")
+                append("          const inDialog = !!(t.closest && t.closest('[role=\"dialog\"], [role=\"menu\"], .settings-modal-container, .settings-modal-backdrop, [data-testid=\"bottom-sheet\"]'));\n")
+                append("          const sb = getSidebarEl();\n")
+                append("          if (!inDialog && isPhoneSidebarOpen() && sb && !sb.contains(t)) {\n")
+                append("            try { t.blur(); } catch (_) {}\n")
+                append("            hideAndroidIme();\n")
+                append("          }\n")
+                append("        }, true);\n")
+                append("      })();\n")
+                append("      let drawerTouchTarget = null;\n")
+                append("      function cancelPendingTouchHold(target) {\n")
+                append("        const el = target || drawerTouchTarget;\n")
+                append("        if (!el || typeof el.dispatchEvent !== 'function') return;\n")
+                append("        if (el.closest && el.closest('[data-testid=\"bottom-sheet\"], .agy-sheet')) return;\n")
+                append("        try { el.dispatchEvent(new TouchEvent('touchcancel', { bubbles: true, cancelable: true })); } catch (err) {}\n")
+                append("        try { el.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, cancelable: true, pointerType: 'touch' })); } catch (err) {}\n")
+                append("        try { el.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false, cancelable: true })); } catch (err) {}\n")
+                append("      }\n")
+                append("      window.__agyDismissSidebarMenus = function() {\n")
+                append("        try {\n")
+                append("          const isTab = !!document.body?.classList?.contains('agy-layout-tablet');\n")
+                append("          const shouldBlock = !isTab && (!document.body?.classList?.contains('agy-sidebar-open') || isDraggingDrawer);\n")
+                append("          if (!shouldBlock) return;\n")
+                append("          let dismissed = false;\n")
+                append("          document.querySelectorAll('[role=\"menu\"]').forEach((menu) => {\n")
+                append("            const txt = (menu.textContent || '');\n")
+                append("            const isSidebarMenu = !!menu.querySelector('[data-testid*=\"conversation-\"], [data-testid*=\"project-\"]') || (/Rename|Archive|Pin|Delete|Mark as|Group/i.test(txt) && !txt.includes('Switch Workspace'));\n")
+                append("            if (isSidebarMenu) {\n")
+                append("              menu.setAttribute('data-agy-sidebar-menu', '1');\n")
+                append("              menu.style.setProperty('display', 'none', 'important');\n")
+                append("              dismissed = true;\n")
+                append("            }\n")
+                append("          });\n")
+                append("          if (dismissed) {\n")
+                append("            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true }));\n")
+                append("          }\n")
+                append("        } catch (err) {}\n")
+                append("      };\n")
                 append("      document.addEventListener('touchstart', (e) => {\n")
+                append("        if (!e.isTrusted) return;\n")
+                append("        if (location.pathname.startsWith('/onboarding')) return;\n")
+                append("        if (e.touches && e.touches.length === 1) {\n")
+                append("          swipeStartX = e.touches[0].clientX;\n")
+                append("          swipeStartY = e.touches[0].clientY;\n")
+                append("          drawerTouchTarget = e.target;\n")
+                append("          window.__agySwipeDetected = false;\n")
+                append("          document.body?.classList?.remove('agy-swiping');\n")
+                append("        }\n")
                 append("        if (isTabletViewport() || e.touches.length !== 1) return;\n")
                 append("        const t = e.touches[0];\n")
                 append("        touchStartX = t.clientX;\n")
@@ -2067,10 +2857,31 @@ class JetskiBundleLoader {
                 append("        drawerDragDir = 0;\n")
                 append("        isDrawerTouchActive = true;\n")
                 append("        isTouchTrackingSidebar = !!(sidebar && sidebar.contains(e.target) && isSbOpen(sidebar));\n")
+                append("        if ((document.body?.classList?.contains('agy-sidebar-open') || (e.target && e.target.closest && e.target.closest('[role=\"navigation\"], [data-testid=\"sidebar-split\"] > .flex:first-child, [data-testid=\"conversation-list-sidebar\"], [data-sidebar-row-id], [data-sidebar-section-drop-id], [data-project-card=\"true\"], a[href*=\"/conversation\"]'))) && !e.target.closest('input, textarea, select, [data-testid=\"bottom-sheet\"], [role=\"menu\"], [role=\"dialog\"]')) {\n")
+                append("          e.stopPropagation();\n")
+                append("        }\n")
                 append("      }, { capture: true, passive: true });\n")
+                append("      document.addEventListener('dragstart', (e) => {\n")
+                append("        if (e.target && e.target.closest && e.target.closest('[role=\"navigation\"], [data-testid=\"sidebar-split\"] > .flex:first-child, [data-testid=\"conversation-list-sidebar\"], [data-sidebar-row-id], [data-sidebar-section-drop-id], a[href*=\"/conversation\"]')) {\n")
+                append("          e.preventDefault();\n")
+                append("          e.stopPropagation();\n")
+                append("        }\n")
+                append("      }, true);\n")
                 append("      document.addEventListener('touchmove', (e) => {\n")
+                append("        if (!e.isTrusted) return;\n")
+                append("        if (location.pathname.startsWith('/onboarding')) return;\n")
+                append("        if (e.touches && e.touches.length === 1) {\n")
+                append("          const dist = Math.hypot(e.touches[0].clientX - swipeStartX, e.touches[0].clientY - swipeStartY);\n")
+                append("          if (dist > SWIPE_MOVE_THRESHOLD_PX) {\n")
+                append("            window.__agySwipeDetected = true;\n")
+                append("            window.__agySuppressContextUntil = Date.now() + 850;\n")
+                append("            document.body?.classList?.add('agy-swiping');\n")
+                append("            window.__agyCancelSidebarHold?.();\n")
+                append("            window.__agyDismissSidebarMenus?.();\n")
+                append("          }\n")
+                append("        }\n")
                 append("        if (!isDrawerTouchActive || e.touches.length !== 1) return;\n")
-                append("        if (isSidebarAnimating || isPointerDragging) return;\n")
+                append("        if (isSidebarAnimating) return;\n")
                 append("        const sb = document.querySelector('.agy-shell .flex-1 [data-testid=sidebar-split] > .flex:first-child');\n")
                 append("        if (!sb) return;\n")
                 append("        const dialog = document.querySelector('div[role=\"dialog\"]');\n")
@@ -2085,6 +2896,8 @@ class JetskiBundleLoader {
                 append("            isDraggingDrawer = true;\n")
                 append("            window.__agyDraggingDrawer = true;\n")
                 append("            drawerDragDir = -1;\n")
+                append("            cancelPendingTouchHold(e.target);\n")
+                append("            window.__agySuppressContextUntil = Date.now() + 1100;\n")
                 append("          } else if (!isTouchTrackingSidebar && dxRight > 10 && dy < dxRight * 1.15) {\n")
                 append("            isDraggingDrawer = true;\n")
                 append("            window.__agyDraggingDrawer = true;\n")
@@ -2096,18 +2909,27 @@ class JetskiBundleLoader {
                 append("        if (isDraggingDrawer) {\n")
                 append("          if (e.cancelable) e.preventDefault();\n")
                 append("          e.stopPropagation();\n")
-                append("          const w = window.innerWidth || 411;\n")
+                append("          window.__agySuppressContextUntil = Date.now() + 1100;\n")
+                append("          window.__agyDismissSidebarMenus?.();\n")
+                append("          const drawerW = sb.offsetWidth || Math.max(240, (window.innerWidth || 411) - 60);\n")
+                append("          document.body?.classList?.add('agy-sidebar-dragging');\n")
                 append("          sb.style.setProperty('transition', 'none', 'important');\n")
+                append("          let progress = 0;\n")
                 append("          if (drawerDragDir === 1) {\n")
-                append("            const pct = Math.min(0, -100 + (Math.max(0, dxRight) / w) * 100);\n")
+                append("            progress = Math.max(0, Math.min(1, dxRight / drawerW));\n")
+                append("            const pct = -100 + progress * 100;\n")
                 append("            sb.style.setProperty('transform', 'translate3d(' + pct + '%, 0, 0)', 'important');\n")
                 append("          } else {\n")
-                append("            const pct = Math.max(-100, -(Math.max(0, dxLeft) / w) * 100);\n")
+                append("            progress = Math.max(0, Math.min(1, 1 - (dxLeft / drawerW)));\n")
+                append("            const pct = -(1 - progress) * 100;\n")
                 append("            sb.style.setProperty('transform', 'translate3d(' + pct + '%, 0, 0)', 'important');\n")
                 append("          }\n")
+                append("          document.documentElement.style.setProperty('--agy-sb-blur', progress.toFixed(3));\n")
                 append("        }\n")
                 append("      }, { capture: true, passive: false });\n")
                 append("      const finishDrawerTouch = (e) => {\n")
+                append("        if (!e.isTrusted) return;\n")
+                append("        setTimeout(() => { document.body?.classList?.remove('agy-swiping'); }, 90);\n")
                 append("        if (!isDrawerTouchActive) return;\n")
                 append("        isDrawerTouchActive = false;\n")
                 append("        const t = (e.changedTouches && e.changedTouches[0]) || { clientX: touchStartX, clientY: touchStartY };\n")
@@ -2117,36 +2939,77 @@ class JetskiBundleLoader {
                 append("        const sb = document.querySelector('.agy-shell .flex-1 [data-testid=sidebar-split] > .flex:first-child');\n")
                 append("        if (isDraggingDrawer) {\n")
                 append("          e.stopPropagation();\n")
+                append("          if (drawerDragDir === -1) cancelPendingTouchHold(drawerTouchTarget || e.target);\n")
                 append("          const w = window.innerWidth || 411;\n")
                 append("          const threshold = Math.min(60, w * 0.16);\n")
                 append("          const shouldToggle = (drawerDragDir === 1 && dxRight > threshold) || (drawerDragDir === -1 && dxLeft > threshold);\n")
                 append("          const dir = drawerDragDir;\n")
+                append("          const targetOpen = shouldToggle ? (dir === 1) : (dir !== 1);\n")
                 append("          isDraggingDrawer = false;\n")
                 append("          window.__agyDraggingDrawer = false;\n")
                 append("          drawerDragDir = 0;\n")
-                append("          if (shouldToggle) {\n")
-                append("            const toggleBtn = document.querySelector('[aria-label=\"Toggle Sidebar\"]');\n")
-                append("            if (toggleBtn) toggleBtn.click();\n")
+                append("          if (!targetOpen) {\n")
+                append("            window.__agySuppressContextUntil = Date.now() + 1100;\n")
+                append("            window.__agyDismissSidebarMenus?.();\n")
+                append("            setTimeout(() => window.__agyDismissSidebarMenus?.(), 80);\n")
+                append("            setTimeout(() => window.__agyDismissSidebarMenus?.(), 280);\n")
+                append("            setTimeout(() => window.__agyDismissSidebarMenus?.(), 560);\n")
                 append("          }\n")
+                append("          // Pin --agy-sb-blur to final target BEFORE removing agy-sidebar-dragging so CSS transitions smoothly with zero unblur flicker\n")
+                append("          document.documentElement.style.setProperty('--agy-sb-blur', targetOpen ? '1' : '0');\n")
+                append("          document.body?.classList?.remove('agy-sidebar-dragging');\n")
+                append("          document.body?.classList?.toggle('agy-sidebar-open', targetOpen);\n")
+                append("          if (shouldToggle) {\n")
+                append("            const toggleBtn = findLeftSidebarToggleBtn();\n")
+                append("            if (toggleBtn && (!sb || isSbOpen(sb) !== targetOpen)) toggleBtn.click();\n")
+                append("          }\n")
+                append("          suppressNextClick = true;\n")
+                append("          setTimeout(() => { suppressNextClick = false; }, 280);\n")
+                append("          isSidebarAnimating = true;\n")
+                append("          document.body?.classList?.add('agy-sidebar-animating');\n")
                 append("          if (sb) {\n")
                 append("            sb.style.setProperty('transition', 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)', 'important');\n")
-                append("            const targetPct = shouldToggle ? (dir === 1 ? '0%' : '-100%') : (dir === 1 ? '-100%' : '0%');\n")
+                append("            const targetPct = targetOpen ? '0%' : '-100%';\n")
                 append("            sb.style.setProperty('transform', 'translate3d(' + targetPct + ', 0, 0)', 'important');\n")
                 append("          }\n")
-                append("          isSidebarAnimating = true;\n")
                 append("          setTimeout(() => {\n")
                 append("            isSidebarAnimating = false;\n")
+                append("            document.body?.classList?.remove('agy-sidebar-animating');\n")
                 append("            if (sb) {\n")
                 append("              sb.style.removeProperty('transition');\n")
                 append("              sb.style.removeProperty('transform');\n")
-                append("              if (dir === 1) {\n")
+                append("              if (!targetOpen && dir === 1) {\n")
                 append("                if (drawerSavedVisibility) sb.style.visibility = drawerSavedVisibility;\n")
                 append("                else sb.style.removeProperty('visibility');\n")
+                append("              } else if (targetOpen) {\n")
+                append("                sb.style.removeProperty('visibility');\n")
                 append("              }\n")
                 append("            }\n")
                 append("            scheduleMobileUiSync();\n")
+                append("            requestAnimationFrame(() => document.documentElement.style.removeProperty('--agy-sb-blur'));\n")
+                append("            if (!targetOpen) window.__agyDismissSidebarMenus?.();\n")
                 append("          }, 235);\n")
+                append("          drawerTouchTarget = null;\n")
                 append("          return;\n")
+                append("        }\n")
+                append("        drawerTouchTarget = null;\n")
+                append("        const settingsContainer = document.querySelector('.settings-modal-container');\n")
+                append("        if (settingsContainer && settingsContainer.contains(e.target)) {\n")
+                append("          const sbDrawer = settingsContainer.querySelector('.surface-opaque.bg-sidebar.z-50');\n")
+                append("          const sbBackdrop = settingsContainer.querySelector('.bg-black\\\\/45.z-40');\n")
+                append("          if (sbDrawer && dxLeft > 45 && dy < dxLeft * 0.85) {\n")
+                append("            if (!sbDrawer.classList.contains('agy-settings-sb-closing')) {\n")
+                append("              sbDrawer.classList.add('agy-settings-sb-closing');\n")
+                append("              if (sbBackdrop) sbBackdrop.classList.add('agy-settings-bd-closing');\n")
+                append("              setTimeout(() => { (sbBackdrop || sbDrawer.querySelector('button'))?.click(); }, 195);\n")
+                append("            }\n")
+                append("            return;\n")
+                append("          }\n")
+                append("          if (!sbDrawer && dxRight > 45 && dy < dxRight * 0.85) {\n")
+                append("            const openMenuBtn = settingsContainer.querySelector('button[aria-label=\"Open settings menu\"]');\n")
+                append("            if (openMenuBtn) openMenuBtn.click();\n")
+                append("            return;\n")
+                append("          }\n")
                 append("        }\n")
                 append("        const dialog = document.querySelector('div[role=\"dialog\"]:not([data-testid=\"bottom-sheet\"])');\n")
                 append("        if (dialog && dialog.contains(e.target) && dxLeft > 55 && dy < 90) {\n")
@@ -2231,7 +3094,30 @@ class JetskiBundleLoader {
                 append("        if (sheet && sheet.scrollLeft !== 0) sheet.scrollLeft = 0;\n")
                 append("        const sb = document.querySelector('.agy-shell .flex-1 [data-testid=sidebar-split] > .flex:first-child');\n")
                 append("        const isOpen = isSbOpen(sb);\n")
-                append("        document.body.classList.toggle('agy-sidebar-open', isOpen);\n")
+                append("        if (!isSidebarAnimating && !isDraggingDrawer) {\n")
+                append("          document.body.classList.toggle('agy-sidebar-open', isOpen);\n")
+                append("        }\n")
+                append("        window.__agyDismissSidebarMenus?.();\n")
+                append("        try {\n")
+                append("          const rootEl = document.getElementById('root');\n")
+                append("          if (rootEl && rootEl.childElementCount > 0 && !window.__agyReportedContentMounted) {\n")
+                append("            window.__agyReportedContentMounted = true;\n")
+                append("            window.__ANTIGRAVITY_ANDROID_BRIDGE__?.reportContentMounted?.();\n")
+                append("          }\n")
+                append("        } catch (err) {}\n")
+                append("        const sbSplit = document.querySelector('.agy-shell .flex-1 [data-testid=sidebar-split]');\n")
+                append("        if (sbSplit && !document.getElementById('agy-sidebar-scrim')) {\n")
+                append("          const scrim = document.createElement('div');\n")
+                append("          scrim.id = 'agy-sidebar-scrim';\n")
+                append("          scrim.setAttribute('aria-hidden', 'true');\n")
+                append("          scrim.addEventListener('click', (ev) => {\n")
+                append("            ev.stopPropagation();\n")
+                append("            const btn = document.querySelector('[aria-label=\"Toggle Sidebar\"]');\n")
+                append("            if (btn) btn.click();\n")
+                append("          });\n")
+                append("          sbSplit.appendChild(scrim);\n")
+                append("        }\n")
+                append("        setupHolidaySnowDismissAutoHide();\n")
                 append("        document.querySelectorAll('button[data-testid=\"sidebar-toggle\"], button[aria-label=\"Toggle Sidebar\"]').forEach((b) => {\n")
                 append("          if (b.hasAttribute('data-tooltip-id')) b.removeAttribute('data-tooltip-id');\n")
                 append("        });\n")
@@ -2247,6 +3133,39 @@ class JetskiBundleLoader {
                 append("          header.appendChild(note);\n")
                 append("        }\n")
                 append("        ensureHostSettingsButton(sb);\n")
+                append("      }\n")
+                append("      let snowDismissTimer = null;\n")
+                append("      function setupHolidaySnowDismissAutoHide() {\n")
+                append("        if (window.__agySnowDismissBound) return;\n")
+                append("        window.__agySnowDismissBound = true;\n")
+                append("        const revealBriefly = () => {\n")
+                append("          if (!document.body) return;\n")
+                append("          document.body.classList.add('agy-snow-dismiss-visible');\n")
+                append("          if (snowDismissTimer) clearTimeout(snowDismissTimer);\n")
+                append("          snowDismissTimer = setTimeout(() => {\n")
+                append("            document.body?.classList?.remove('agy-snow-dismiss-visible');\n")
+                append("          }, 3500);\n")
+                append("        };\n")
+                append("        document.addEventListener('pointerdown', (e) => {\n")
+                append("          const t = e.target;\n")
+                append("          if (!t || !t.closest) return;\n")
+                append("          if (t.closest('[data-testid=\"holiday-frost-dismiss-button\"]')) {\n")
+                append("            if (snowDismissTimer) clearTimeout(snowDismissTimer);\n")
+                append("            setTimeout(() => document.body?.classList?.remove('agy-snow-dismiss-visible'), 250);\n")
+                append("            return;\n")
+                append("          }\n")
+                append("          if (t.closest('[data-testid=\"holiday-snow-ridge-hit\"]')) {\n")
+                append("            revealBriefly();\n")
+                append("            return;\n")
+                append("          }\n")
+                append("          const overlay = document.querySelector('[data-testid=\"holiday-snow-overlay\"]');\n")
+                append("          if (overlay && typeof e.clientY === 'number') {\n")
+                append("            const r = overlay.getBoundingClientRect();\n")
+                append("            if (r.width > 0 && Math.abs(e.clientY - r.top) <= 32 && e.clientX >= r.left && e.clientX <= r.right) {\n")
+                append("              revealBriefly();\n")
+                append("            }\n")
+                append("          }\n")
+                append("        }, { capture: true, passive: true });\n")
                 append("      }\n")
                 append("      function findSidebarSettingsBtn(sb) {\n")
                 append("        if (!sb) return null;\n")
@@ -2312,6 +3231,7 @@ class JetskiBundleLoader {
                 append("        const btn = e.target && e.target.closest ? e.target.closest('button') : null;\n")
                 append("        if (btn && window.__ANTIGRAVITY_ANDROID_BRIDGE__?.startSpeechToText && isComposerMicButton(btn)) {\n")
                 append("          e.preventDefault();\n")
+                append("          e.stopPropagation();\n")
                 append("        }\n")
                 append("        const sb = document.querySelector('.agy-shell .flex-1 [data-testid=sidebar-split] > .flex:first-child');\n")
                 append("        const settingsBtn = sb ? findSidebarSettingsBtn(sb) : null;\n")
@@ -2346,6 +3266,12 @@ class JetskiBundleLoader {
                 append("      document.addEventListener('pointerup', clearHostHold, true);\n")
                 append("      document.addEventListener('pointercancel', clearHostHold, true);\n")
                 append("      document.addEventListener('contextmenu', (e) => {\n")
+                append("        const inSidebar = !!(document.body?.classList?.contains('agy-sidebar-open') && (!e.target.closest || !e.target.closest('textarea, input, [contenteditable=\"true\"]'))) || !!(e.target && e.target.closest && e.target.closest('.agy-shell [role=\"navigation\"], [data-testid=\"sidebar-split\"], [data-testid=\"conversation-list-sidebar\"], [data-sidebar-row-id], [data-sidebar-section-drop-id], [data-project-card=\"true\"], a[href*=\"/conversation\"]'));\n")
+                append("        if (window.__agySwipeDetected || isDraggingDrawer || isSidebarAnimating || Date.now() < (window.__agySuppressContextUntil || 0) || inSidebar) {\n")
+                append("          e.preventDefault();\n")
+                append("          e.stopImmediatePropagation();\n")
+                append("          return;\n")
+                append("        }\n")
                 append("        if (e.target && e.target.closest && e.target.closest('[data-testid=\"conversation-view\"], textarea, [contenteditable=\"true\"]')) {\n")
                 append("          e.stopImmediatePropagation();\n")
                 append("        }\n")
@@ -2356,16 +3282,35 @@ class JetskiBundleLoader {
                 append("          e.preventDefault(); e.stopPropagation();\n")
                 append("          return;\n")
                 append("        }\n")
-                append("        if (suppressNextClick || isSidebarAnimating) {\n")
+                append("        if ((suppressNextClick || isSidebarAnimating) && e.isTrusted) {\n")
                 append("          e.preventDefault();\n")
                 append("          e.stopPropagation();\n")
                 append("          return;\n")
+                append("        }\n")
+                append("        if (e.isTrusted) {\n")
+                append("          const settingsBd = e.target.closest('.settings-modal-container .bg-black\\\\/45.z-40');\n")
+                append("          const settingsClose = e.target.closest('.settings-modal-container .surface-opaque.bg-sidebar.z-50 > div:first-child button');\n")
+                append("          if ((settingsBd || settingsClose) && !e.target.__agyAllowSettingsClose) {\n")
+                append("            const sbDrawer = document.querySelector('.settings-modal-container .surface-opaque.bg-sidebar.z-50');\n")
+                append("            const sbBackdrop = document.querySelector('.settings-modal-container .bg-black\\\\/45.z-40');\n")
+                append("            if (sbDrawer && !sbDrawer.classList.contains('agy-settings-sb-closing')) {\n")
+                append("              e.preventDefault(); e.stopPropagation();\n")
+                append("              sbDrawer.classList.add('agy-settings-sb-closing');\n")
+                append("              if (sbBackdrop) sbBackdrop.classList.add('agy-settings-bd-closing');\n")
+                append("              const targetBtn = settingsBd || settingsClose;\n")
+                append("              setTimeout(() => { try { targetBtn.__agyAllowSettingsClose = true; targetBtn.click(); } catch (_) {} }, 195);\n")
+                append("              return;\n")
+                append("            }\n")
+                append("          }\n")
                 append("        }\n")
                 append("        setTimeout(syncMobileUiState, 50);\n")
                 append("        const micBtn = e.target.closest('button');\n")
                 append("        if (micBtn && window.__ANTIGRAVITY_ANDROID_BRIDGE__?.startSpeechToText && isComposerMicButton(micBtn)) {\n")
                 append("          e.preventDefault();\n")
                 append("          e.stopPropagation();\n")
+                append("          const nowTs = Date.now();\n")
+                append("          if (nowTs - (window.__agyMicClickAt || 0) < 400) return;\n")
+                append("          window.__agyMicClickAt = nowTs;\n")
                 append("          try {\n")
                 append("            if (window.__agyVoiceRecording) {\n")
                 append("              window.__agyResetMicVisual?.();\n")
@@ -2487,6 +3432,7 @@ class JetskiBundleLoader {
                 append("      };\n")
                 append("      function tryInsertIntoEditor(editor, value) {\n")
                 append("        if (!editor) return false;\n")
+                append("        window.__agyAllowFocusUntil = Date.now() + 800;\n")
                 append("        editor.focus();\n")
                 append("        try {\n")
                 append("          const sel = window.getSelection();\n")
@@ -2502,6 +3448,13 @@ class JetskiBundleLoader {
                 append("        try {\n")
                 append("          ok = !!document.execCommand('insertText', false, value);\n")
                 append("        } catch (err) {}\n")
+                append("        if (!ok) {\n")
+                append("          try {\n")
+                append("            const dt = new DataTransfer();\n")
+                append("            dt.setData('text/plain', value);\n")
+                append("            ok = editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));\n")
+                append("          } catch (err) {}\n")
+                append("        }\n")
                 append("        if (!ok) {\n")
                 append("          try {\n")
                 append("            editor.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertText', data: value, bubbles: true, cancelable: true }));\n")
@@ -2536,138 +3489,11 @@ class JetskiBundleLoader {
                 append("          }\n")
                 append("        }\n")
                 append("      };\n")
-                append("      let dragTimer = null;\n")
-                append("      let dragTarget = null;\n")
-                append("      let dragScrollContainer = null;\n")
-                append("      let isPointerDragging = false;\n")
-                append("      let dragStartX = 0;\n")
-                append("      let dragStartY = 0;\n")
-                append("      function findPointerDragTarget(el) {\n")
-                append("        if (!el || !el.closest) return null;\n")
-                append("        if (el.closest('[data-no-drag], button[aria-label*=\"options\" i], button[data-testid*=\"kebab\" i]')) return null;\n")
-                append("        const row = el.closest('[data-sidebar-row-id]');\n")
-                append("        if (row) return row;\n")
-                append("        const proj = el.closest('[data-project-card=\"true\"], button[data-testid=\"project-header\"]');\n")
-                append("        if (proj) return proj;\n")
-                append("        return el.closest('[draggable=\"true\"]');\n")
-                append("      }\n")
-                append("      function emitPointerAndMouse(target, pType, mType, x, y) {\n")
-                append("        try {\n")
-                append("          target.dispatchEvent(new PointerEvent(pType, {\n")
-                append("            pointerId: 1, pointerType: 'mouse', isPrimary: true,\n")
-                append("            button: 0, buttons: pType === 'pointerup' ? 0 : 1,\n")
-                append("            clientX: x, clientY: y, bubbles: true, cancelable: true\n")
-                append("          }));\n")
-                append("          target.dispatchEvent(new MouseEvent(mType, {\n")
-                append("            button: 0, buttons: mType === 'mouseup' ? 0 : 1,\n")
-                append("            clientX: x, clientY: y, bubbles: true, cancelable: true\n")
-                append("          }));\n")
-                append("        } catch (err) {}\n")
-                append("      }\n")
-                append("      let lastTouchX = 0;\n")
-                append("      let lastTouchY = 0;\n")
-                append("      let isScrollFallback = false;\n")
                 append("      document.addEventListener('selectstart', (e) => {\n")
                 append("        if (e.target && e.target.closest && e.target.closest('[role=\"navigation\"]')) {\n")
                 append("          e.preventDefault();\n")
                 append("        }\n")
                 append("      }, true);\n")
-                append("      const cancelPendingItemDrag = () => {\n")
-                append("        if (dragTimer) { clearTimeout(dragTimer); dragTimer = null; }\n")
-                append("        if (!isPointerDragging) { dragTarget = null; }\n")
-                append("      };\n")
-                append("      document.addEventListener('scroll', (e) => {\n")
-                append("        if (dragTarget && !isPointerDragging && e.target && e.target.closest && e.target.closest('[role=\"navigation\"]')) {\n")
-                append("          cancelPendingItemDrag();\n")
-                append("        }\n")
-                append("      }, { capture: true, passive: true });\n")
-                append("      document.addEventListener('pointermove', (e) => {\n")
-                append("        if (e.pointerType !== 'touch' || !dragTarget || isPointerDragging) return;\n")
-                append("        if (Math.hypot(e.clientX - dragStartX, e.clientY - dragStartY) > 8) {\n")
-                append("          cancelPendingItemDrag();\n")
-                append("          isScrollFallback = true;\n")
-                append("          lastTouchX = e.clientX;\n")
-                append("          lastTouchY = e.clientY;\n")
-                append("        }\n")
-                append("      }, { capture: true, passive: true });\n")
-                append("      document.addEventListener('touchstart', (e) => {\n")
-                append("        if (e.touches.length !== 1) return;\n")
-                append("        const target = findPointerDragTarget(e.target);\n")
-                append("        if (!target) return;\n")
-                append("        const t = e.touches[0];\n")
-                append("        dragStartX = t.clientX;\n")
-                append("        dragStartY = t.clientY;\n")
-                append("        lastTouchX = t.clientX;\n")
-                append("        lastTouchY = t.clientY;\n")
-                append("        dragTarget = target;\n")
-                append("        dragScrollContainer = target.closest('.overflow-y-auto');\n")
-                append("        isPointerDragging = false;\n")
-                append("        isScrollFallback = false;\n")
-                append("        dragTimer = setTimeout(() => {\n")
-                append("          if (!dragTarget || isDraggingDrawer) return;\n")
-                append("          isPointerDragging = true;\n")
-                append("          if (dragScrollContainer) dragScrollContainer.style.touchAction = 'none';\n")
-                append("          dragTarget.style.opacity = '0.7';\n")
-                append("          if (dragTarget.getAttribute('draggable') === 'true') {\n")
-                append("            try { dragTarget.dispatchEvent(new Event('dragstart', { bubbles: true, cancelable: true })); } catch (err) {}\n")
-                append("          }\n")
-                append("          emitPointerAndMouse(dragTarget, 'pointerdown', 'mousedown', dragStartX, dragStartY);\n")
-                append("        }, 2000);\n")
-                append("      }, { passive: true });\n")
-                append("      document.addEventListener('touchmove', (e) => {\n")
-                append("        if (isScrollFallback && dragScrollContainer && e.touches.length === 1) {\n")
-                append("          const t = e.touches[0];\n")
-                append("          dragScrollContainer.scrollTop += (lastTouchY - t.clientY);\n")
-                append("          lastTouchX = t.clientX;\n")
-                append("          lastTouchY = t.clientY;\n")
-                append("          return;\n")
-                append("        }\n")
-                append("        if (!dragTarget) return;\n")
-                append("        const t = e.touches[0];\n")
-                append("        if (!isPointerDragging) {\n")
-                append("          if (Math.hypot(t.clientX - dragStartX, t.clientY - dragStartY) > 8) {\n")
-                append("            cancelPendingItemDrag();\n")
-                append("            isScrollFallback = true;\n")
-                append("            lastTouchX = t.clientX;\n")
-                append("            lastTouchY = t.clientY;\n")
-                append("          }\n")
-                append("        } else {\n")
-                append("          e.preventDefault();\n")
-                append("          const nav = document.querySelector('[role=\"navigation\"]');\n")
-                append("          const navR = nav ? nav.getBoundingClientRect() : null;\n")
-                append("          const cx = navR ? Math.max(navR.left + 8, Math.min(t.clientX, navR.right - 8)) : t.clientX;\n")
-                append("          const cy = navR ? Math.max(navR.top + 8, Math.min(t.clientY, navR.bottom - 8)) : t.clientY;\n")
-                append("          lastTouchX = cx;\n")
-                append("          lastTouchY = cy;\n")
-                append("          emitPointerAndMouse(document, 'pointermove', 'mousemove', cx, cy);\n")
-                append("        }\n")
-                append("      }, { passive: false });\n")
-                append("      const endPointerDrag = (e) => {\n")
-                append("        if (e && e.type && e.type.startsWith('pointer') && e.pointerType === 'mouse') return;\n")
-                append("        if (dragTimer) { clearTimeout(dragTimer); dragTimer = null; }\n")
-                append("        isScrollFallback = false;\n")
-                append("        if (isPointerDragging) {\n")
-                append("          isPointerDragging = false;\n")
-                append("          suppressNextClick = true;\n")
-                append("          setTimeout(() => { suppressNextClick = false; }, 300);\n")
-                append("          const t = e.changedTouches && e.changedTouches[0];\n")
-                append("          const nav = document.querySelector('[role=\"navigation\"]');\n")
-                append("          const navR = nav ? nav.getBoundingClientRect() : null;\n")
-                append("          const rawX = t ? t.clientX : (e.clientX || lastTouchX || dragStartX);\n")
-                append("          const rawY = t ? t.clientY : (e.clientY || lastTouchY || dragStartY);\n")
-                append("          const x = navR ? Math.max(navR.left + 8, Math.min(rawX, navR.right - 8)) : rawX;\n")
-                append("          const y = navR ? Math.max(navR.top + 8, Math.min(rawY, navR.bottom - 8)) : rawY;\n")
-                append("          emitPointerAndMouse(document, 'pointerup', 'mouseup', x, y);\n")
-                append("          if (dragTarget) dragTarget.style.opacity = '';\n")
-                append("        }\n")
-                append("        if (dragScrollContainer) { dragScrollContainer.style.touchAction = ''; dragScrollContainer = null; }\n")
-                append("        isPointerDragging = false;\n")
-                append("        dragTarget = null;\n")
-                append("      };\n")
-                append("      window.addEventListener('touchend', endPointerDrag, { capture: true, passive: true });\n")
-                append("      window.addEventListener('touchcancel', endPointerDrag, { capture: true, passive: true });\n")
-                append("      window.addEventListener('pointerup', endPointerDrag, { capture: true, passive: true });\n")
-                append("      window.addEventListener('pointercancel', endPointerDrag, { capture: true, passive: true });\n")
                 append("    })();\n")
                 append("    (function() {\n")
                 append("      let isTouchScrollingChat = false;\n")
@@ -2727,6 +3553,7 @@ class JetskiBundleLoader {
                 append("        if (vp) {\n")
                 append("          isTouchScrollingChat = true;\n")
                 append("          userPausedScrollAt = Date.now();\n")
+                append("          if (distFromBottom(vp) > 48) window.__agyAllowAutoScrollUntil = 0;\n")
                 append("        }\n")
                 append("      }, { capture: true, passive: true });\n")
                 append("      const endChatTouch = () => { isTouchScrollingChat = false; };\n")
@@ -2745,11 +3572,18 @@ class JetskiBundleLoader {
                 append("        const prev = lastTopMap.has(vp) ? lastTopMap.get(vp) : vp.scrollTop;\n")
                 append("        const cur = vp.scrollTop;\n")
                 append("        lastTopMap.set(vp, cur);\n")
-                append("        if (isTouchScrollingChat && (cur < prev - 2 || distFromBottom(vp) > 36)) {\n")
+                append("        if (cur < prev - 2 || (isTouchScrollingChat && distFromBottom(vp) > 36)) {\n")
                 append("          userPausedScrollAt = Date.now();\n")
+                append("          if (distFromBottom(vp) > 48) window.__agyAllowAutoScrollUntil = 0;\n")
                 append("        }\n")
                 append("      }, { capture: true, passive: true });\n")
                 append("      document.addEventListener('contextmenu', (e) => {\n")
+                append("        const inSidebar = !!(document.body?.classList?.contains('agy-sidebar-open') && (!e.target.closest || !e.target.closest('textarea, input, [contenteditable=\"true\"]'))) || !!(e.target && e.target.closest && e.target.closest('.agy-shell [role=\"navigation\"], [data-testid=\"sidebar-split\"], [data-testid=\"conversation-list-sidebar\"], [data-sidebar-row-id], [data-sidebar-section-drop-id], [data-project-card=\"true\"], a[href*=\"/conversation\"]'));\n")
+                append("        if (window.__agySwipeDetected || isDraggingDrawer || isSidebarAnimating || Date.now() < (window.__agySuppressContextUntil || 0) || inSidebar) {\n")
+                append("          e.preventDefault();\n")
+                append("          e.stopImmediatePropagation();\n")
+                append("          return;\n")
+                append("        }\n")
                 append("        if (e.target && e.target.closest && e.target.closest('[data-testid=\"conversation-view\"], textarea, [contenteditable=\"true\"]')) {\n")
                 append("          e.stopImmediatePropagation();\n")
                 append("        }\n")
@@ -2766,10 +3600,10 @@ class JetskiBundleLoader {
                 append("          const allowExplicit = (window.__agyAllowAutoScrollUntil || 0) > Date.now();\n")
                 append("          const maxTop = Math.max(0, this.scrollHeight - this.clientHeight);\n")
                 append("          const isBottomJump = typeof targetTop === 'number' && targetTop >= maxTop - 16 && maxTop > 80;\n")
-                append("          if (!allowExplicit && isBottomJump) {\n")
-                append("            if (isTouchScrollingChat || distFromBottom(this) > 48 || (Date.now() - userPausedScrollAt) < 1200) {\n")
-                append("              return;\n")
-                append("            }\n")
+                append("          const loadingOlder = (Date.now() - (window.__agyLastOlderLoadAt || 0)) < 3500;\n")
+                append("          const initialOpen = (Date.now() - (window.__agyConvOpenedAt || 0)) < 1500 && this.scrollTop <= 4 && !isTouchScrollingChat && userPausedScrollAt === 0;\n")
+                append("          if (!allowExplicit && isBottomJump && (loadingOlder || (!initialOpen && (isTouchScrollingChat || distFromBottom(this) > 48 || (Date.now() - userPausedScrollAt) < 1200)))) {\n")
+                append("            return;\n")
                 append("          }\n")
                 append("        }\n")
                 append("        return origScrollTo.apply(this, arguments);\n")
@@ -2859,6 +3693,12 @@ class JetskiBundleLoader {
                 append("        }\n")
                 append("      }, { capture: true, passive: true });\n")
                 append("      document.addEventListener('contextmenu', (e) => {\n")
+                append("        const inSidebar = !!(document.body?.classList?.contains('agy-sidebar-open') && (!e.target.closest || !e.target.closest('textarea, input, [contenteditable=\"true\"]'))) || !!(e.target && e.target.closest && e.target.closest('.agy-shell [role=\"navigation\"], [data-testid=\"sidebar-split\"], [data-testid=\"conversation-list-sidebar\"], [data-sidebar-row-id], [data-sidebar-section-drop-id], [data-project-card=\"true\"], a[href*=\"/conversation\"]'));\n")
+                append("        if (window.__agySwipeDetected || isDraggingDrawer || isSidebarAnimating || Date.now() < (window.__agySuppressContextUntil || 0) || inSidebar) {\n")
+                append("          e.preventDefault();\n")
+                append("          e.stopImmediatePropagation();\n")
+                append("          return;\n")
+                append("        }\n")
                 append("        if (e.target && e.target.closest && e.target.closest('[data-testid=\"conversation-view\"], textarea, [contenteditable=\"true\"]')) {\n")
                 append("          e.stopImmediatePropagation();\n")
                 append("        }\n")
@@ -2940,163 +3780,6 @@ class JetskiBundleLoader {
                 append("        el.textContent = 'pre, pre.shiki, [data-testid=\"conversation-view\"] pre { background-color: ' + t.bg + ' !important; color: ' + t.fg + ' !important; border: 1px solid ' + t.border + ' !important; border-radius: 10px !important; overflow-x: auto !important; } pre code, pre > div { background-color: transparent !important; color: ' + t.fg + ' !important; border-radius: 0 !important; }';\n")
                 append("      };\n")
                 append("      try { const initTheme = window.__ANTIGRAVITY_ANDROID_BRIDGE__?.getCodeSyntaxTheme?.(); if (initTheme) window.__agyApplyCodeTheme(initTheme); } catch (err) {}\n")
-                append("      // 4. Swipe-to-Action on Conversation Rows\n")
-                append("      let rowSwipeStartX = 0, rowSwipeStartY = 0, rowSwipeEl = null;\n")
-                append("      document.addEventListener('touchstart', (e) => {\n")
-                append("        if (e.touches.length !== 1) return;\n")
-                append("        const row = e.target?.closest?.('[role=\"navigation\"] [data-sidebar-row-id]');\n")
-                append("        if (row) { rowSwipeEl = row; rowSwipeStartX = e.touches[0].clientX; rowSwipeStartY = e.touches[0].clientY; }\n")
-                append("        else { rowSwipeEl = null; }\n")
-                append("      }, { passive: true });\n")
-                append("      document.addEventListener('touchend', (e) => {\n")
-                append("        if (!rowSwipeEl) return;\n")
-                append("        const t = (e.changedTouches && e.changedTouches[0]);\n")
-                append("        const row = rowSwipeEl; rowSwipeEl = null;\n")
-                append("        if (!t) return;\n")
-                append("        const dxLeft = rowSwipeStartX - t.clientX;\n")
-                append("        const dy = Math.abs(t.clientY - rowSwipeStartY);\n")
-                append("        if (dxLeft > 56 && dy < 32 && !window.__agyDraggingDrawer) {\n")
-                append("          const moreBtn = row.querySelector('button[aria-label*=\"options\" i], button[aria-label*=\"More\" i], button[data-testid*=\"kebab\" i]');\n")
-                append("          if (moreBtn) {\n")
-                append("            try { window.__ANTIGRAVITY_ANDROID_BRIDGE__?.triggerHaptic?.('tick'); } catch (err) {}\n")
-                append("            moreBtn.click();\n")
-                append("          }\n")
-                append("        }\n")
-                append("      }, { passive: true });\n")
-                append("    })();\n")
-                append("    (function setupSidebarLongPressDrag() {\n")
-                append("      if (window.__agySidebarLongPressInstalled) return;\n")
-                append("      window.__agySidebarLongPressInstalled = true;\n")
-                append("      let holdTimer = null;\n")
-                append("      let pending = null;\n")
-                append("      let scrolling = null;\n")
-                append("      let dragUnlocked = false;\n")
-                append("      let momentumRaf = null;\n")
-                append("      function stopMomentum() {\n")
-                append("        if (momentumRaf !== null) { cancelAnimationFrame(momentumRaf); momentumRaf = null; }\n")
-                append("      }\n")
-                append("      function clearPending() {\n")
-                append("        if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }\n")
-                append("        pending = null;\n")
-                append("      }\n")
-                append("      function startMomentum(scrollBox, velocityPxPerMs) {\n")
-                append("        stopMomentum();\n")
-                append("        if (!scrollBox || Math.abs(velocityPxPerMs) < 0.15) return;\n")
-                append("        let v = Math.max(-4.5, Math.min(4.5, velocityPxPerMs));\n")
-                append("        let lastTs = performance.now();\n")
-                append("        function step(now) {\n")
-                append("          const dt = Math.min(32, now - lastTs);\n")
-                append("          lastTs = now;\n")
-                append("          const prev = scrollBox.scrollTop;\n")
-                append("          scrollBox.scrollTop = prev - v * dt;\n")
-                append("          v *= Math.pow(0.95, dt / 16);\n")
-                append("          if (Math.abs(v) > 0.03 && scrollBox.scrollTop !== prev) {\n")
-                append("            momentumRaf = requestAnimationFrame(step);\n")
-                append("          } else {\n")
-                append("            momentumRaf = null;\n")
-                append("          }\n")
-                append("        }\n")
-                append("        momentumRaf = requestAnimationFrame(step);\n")
-                append("      }\n")
-                append("      document.addEventListener('pointerdown', function(e) {\n")
-                append("        if (e.__agyAllowPointerDown) return;\n")
-                append("        if (e.pointerType === 'mouse') return;\n")
-                append("        const target = e.target;\n")
-                append("        if (!target || typeof target.closest !== 'function') return;\n")
-                append("        const sidebar = target.closest('[data-testid=\"conversation-list-sidebar\"], [role=\"navigation\"]');\n")
-                append("        if (!sidebar) return;\n")
-                append("        if (target.closest('input, textarea, select, [aria-haspopup]')) return;\n")
-                append("        stopMomentum();\n")
-                append("        clearPending();\n")
-                append("        scrolling = null;\n")
-                append("        dragUnlocked = false;\n")
-                append("        e.stopPropagation();\n")
-                append("        const info = {\n")
-                append("          target: target,\n")
-                append("          pointerId: e.pointerId,\n")
-                append("          pointerType: e.pointerType || 'touch',\n")
-                append("          clientX: e.clientX,\n")
-                append("          clientY: e.clientY,\n")
-                append("          screenX: e.screenX,\n")
-                append("          screenY: e.screenY,\n")
-                append("          scrollBox: target.closest('.overflow-y-auto') || sidebar\n")
-                append("        };\n")
-                append("        pending = info;\n")
-                append("        holdTimer = setTimeout(function() {\n")
-                append("          if (!pending || pending.pointerId !== info.pointerId) return;\n")
-                append("          pending = null;\n")
-                append("          holdTimer = null;\n")
-                append("          dragUnlocked = true;\n")
-                append("          try { if (navigator.vibrate) navigator.vibrate(20); } catch (_) {}\n")
-                append("          try {\n")
-                append("            const syn = new PointerEvent('pointerdown', {\n")
-                append("              bubbles: true,\n")
-                append("              cancelable: true,\n")
-                append("              isPrimary: true,\n")
-                append("              view: window,\n")
-                append("              pointerId: info.pointerId,\n")
-                append("              pointerType: info.pointerType,\n")
-                append("              button: 0,\n")
-                append("              buttons: 1,\n")
-                append("              clientX: info.clientX,\n")
-                append("              clientY: info.clientY,\n")
-                append("              screenX: info.screenX,\n")
-                append("              screenY: info.screenY\n")
-                append("            });\n")
-                append("            syn.__agyAllowPointerDown = true;\n")
-                append("            info.target.dispatchEvent(syn);\n")
-                append("          } catch (_) {}\n")
-                append("        }, 380);\n")
-                append("      }, true);\n")
-                append("      document.addEventListener('pointermove', function(e) {\n")
-                append("        if (dragUnlocked) return;\n")
-                append("        if (scrolling && e.pointerId === scrolling.pointerId) {\n")
-                append("          const dy = e.clientY - scrolling.lastY;\n")
-                append("          const now = performance.now();\n")
-                append("          const dt = Math.max(1, now - scrolling.lastTs);\n")
-                append("          scrolling.velocity = 0.7 * (dy / dt) + 0.3 * scrolling.velocity;\n")
-                append("          scrolling.lastY = e.clientY;\n")
-                append("          scrolling.lastTs = now;\n")
-                append("          if (scrolling.scrollBox) scrolling.scrollBox.scrollTop -= dy;\n")
-                append("          e.stopPropagation();\n")
-                append("          return;\n")
-                append("        }\n")
-                append("        if (!pending || e.pointerId !== pending.pointerId) return;\n")
-                append("        const dx = e.clientX - pending.clientX;\n")
-                append("        const dy = e.clientY - pending.clientY;\n")
-                append("        if (Math.hypot(dx, dy) > 8) {\n")
-                append("          const p = pending;\n")
-                append("          clearPending();\n")
-                append("          if (window.__agyDraggingDrawer || Math.abs(dx) > Math.abs(dy)) {\n")
-                append("            return;\n")
-                append("          }\n")
-                append("          scrolling = {\n")
-                append("            pointerId: p.pointerId,\n")
-                append("            scrollBox: p.scrollBox,\n")
-                append("            lastY: e.clientY,\n")
-                append("            lastTs: performance.now(),\n")
-                append("            velocity: 0,\n")
-                append("            moved: true\n")
-                append("          };\n")
-                append("          if (scrolling.scrollBox) {\n")
-                append("            scrolling.scrollBox.scrollTop -= dy;\n")
-                append("          }\n")
-                append("          e.stopPropagation();\n")
-                append("        }\n")
-                append("      }, true);\n")
-                append("      function finishTouch(e) {\n")
-                append("        if (pending && e.pointerId === pending.pointerId) clearPending();\n")
-                append("        if (scrolling && e.pointerId === scrolling.pointerId) {\n")
-                append("          const s = scrolling;\n")
-                append("          scrolling = null;\n")
-                append("          if (s.moved) {\n")
-                append("            startMomentum(s.scrollBox, s.velocity);\n")
-                append("          }\n")
-                append("        }\n")
-                append("        if (dragUnlocked) dragUnlocked = false;\n")
-                append("      }\n")
-                append("      document.addEventListener('pointerup', finishTouch, true);\n")
-                append("      document.addEventListener('pointercancel', finishTouch, true);\n")
                 append("    })();\n")
                 append("    (function reloadOnceAfterOnboarding() {\n")
                 append("      if (window.__agyOnboardingReloadHook) return;\n")
@@ -3152,8 +3835,9 @@ class JetskiBundleLoader {
             }
         }
 
-        // 2. Fast-path check for verified Antigravity Linux ARM64 (2.36.0, 2.35.2, 2.32.1) & Desktop offsets
+        // 2. Fast-path check for verified Antigravity Linux ARM64 (2.38.0, 2.36.0, 2.35.2, 2.32.1) & Desktop offsets
         for ((knownOffset, knownLength) in listOf(
+            KNOWN_238_ARM64_ZIP_OFFSET to KNOWN_238_ARM64_ZIP_LENGTH,
             KNOWN_236_ARM64_ZIP_OFFSET to KNOWN_236_ARM64_ZIP_LENGTH,
             KNOWN_235_ARM64_ZIP_OFFSET to KNOWN_235_ARM64_ZIP_LENGTH,
             KNOWN_ARM64_ZIP_OFFSET to KNOWN_ARM64_ZIP_LENGTH,

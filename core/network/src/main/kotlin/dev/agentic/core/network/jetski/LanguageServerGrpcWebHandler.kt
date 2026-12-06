@@ -731,6 +731,15 @@ class LanguageServerGrpcWebHandler(
 
             "GetMendelFlags" -> buildJsonObject {
                 put("flags", buildJsonArray {})
+                put("experimentConfig", buildJsonObject {
+                    put("experiments", buildJsonArray {
+                        add(buildJsonObject {
+                            put("keyString", "enable-remote-ai")
+                            put("disabled", false)
+                            put("source", "EXPERIMENT_SOURCE_LANGUAGE_SERVER")
+                        })
+                    })
+                })
             }
             "SetMendelFlagOverrides" -> buildJsonObject {
                 put("flags", buildJsonArray {})
@@ -1098,7 +1107,6 @@ class LanguageServerGrpcWebHandler(
                             add(JsonPrimitive("gemini-3.8-flash-low"))
                         })
                         put("pro", buildJsonArray {
-                            add(JsonPrimitive("gemini-4-argon-medium"))
                             add(JsonPrimitive("claude-opus-5-5-medium"))
                             add(JsonPrimitive("claude-sonnet-5-5-medium"))
                         })
