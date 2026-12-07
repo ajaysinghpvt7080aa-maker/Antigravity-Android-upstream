@@ -162,6 +162,7 @@ fun JetskiWebViewHost(
     var isAppInForeground by remember { mutableStateOf(true) }
     var activeAgentCount by remember { mutableStateOf(0) }
     val lastFinishedNotifByCascade = remember { java.util.concurrent.ConcurrentHashMap<String, Long>() }
+    val pickedFileUris = remember { java.util.concurrent.ConcurrentHashMap<String, Uri>() }
 
     var pendingFilePathCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
     var pendingPermissionRequest by remember { mutableStateOf<PermissionRequest?>(null) }
@@ -215,6 +216,11 @@ fun JetskiWebViewHost(
                 }
             } else {
                 null
+            }
+            if (uris != null) {
+                for (u in uris) {
+                    registerPickedFileUri(context, u, pickedFileUris)
+                }
             }
             callback.onReceiveValue(uris)
         }
@@ -998,6 +1004,16 @@ fun JetskiWebViewHost(
                             onRequestGitLogin?.invoke(reason.ifBlank { "Git command in PRoot" })
                         }
                     }
+
+                    @JavascriptInterface
+                    fun resolvePickedFilePath(name: String, size: Long): String {
+                        val cleanName = name.trim()
+                        if (cleanName.isEmpty()) return ""
+                        val uri = pickedFileUris["$cleanName|$size"]
+                            ?: pickedFileUris["$cleanName|-1"]
+                            ?: return ""
+                        return resolvePickedUriToPRootGuestPath(context, uri, cleanName, size)
+                    }
                 },
                 "__ANTIGRAVITY_ANDROID_BRIDGE__"
             )
@@ -1563,8 +1579,8 @@ fun JetskiWebViewHost(
 
             androidx.compose.runtime.LaunchedEffect(isHubReady, contentMounted, targetUrl) {
                 if (isHubReady && !contentMounted) {
-                    for (step in 1..40) {
-                        kotlinx.coroutines.delay(600)
+                    for (step in 1..120) {
+                        kotlinx.coroutines.delay(200)
                         if (contentMounted) break
                         webViewRef?.evaluateJavascript(
                             "(function(){ var r=document.getElementById('root'); return location.href + '|' + (r ? r.childElementCount : -1); })();"
@@ -1574,7 +1590,7 @@ fun JetskiWebViewHost(
                             val count = value.substringAfter('|', "-1").toIntOrNull() ?: -1
                             if (count > 0) {
                                 contentMounted = true
-                            } else if ((href.isBlank() || href.startsWith("about:")) && step >= 2) {
+                            } else if ((href.isBlank() || href.startsWith("about:")) && step >= 4) {
                                 webViewRef?.onResume()
                                 webViewRef?.resumeTimers()
                                 webViewRef?.loadUrl(targetUrl)
@@ -1899,4 +1915,112 @@ private fun enqueueHttpDownloadToDevice(
             onFallbackExternal(url)
         }
     }
+}
+
+private fun registerPickedFileUri(
+    context: android.content.Context,
+    uri: Uri,
+    registry: java.util.concurrent.ConcurrentHashMap<String, Uri>
+) {
+    runCatching {
+        if (uri.scheme == "file") {
+            val f = uri.path?.let { File(it) } ?: return@runCatching
+            registry["${f.name}|${f.length()}"] = uri
+            registry["${f.name}|-1"] = uri
+            return@runCatching
+        }
+        context.contentResolver.query(
+            uri,
+            arrayOf(
+                android.provider.OpenableColumns.DISPLAY_NAME,
+                android.provider.OpenableColumns.SIZE
+            ),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                val name = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim().orEmpty() else ""
+                val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else -1L
+                if (name.isNotEmpty()) {
+                    if (size >= 0L) registry["$name|$size"] = uri
+                    registry["$name|-1"] = uri
+                }
+            }
+        }
+    }
+}
+
+private fun resolvePickedUriToPRootGuestPath(
+    context: android.content.Context,
+    uri: Uri,
+    displayName: String,
+    size: Long
+): String {
+    val extRoot = runCatching {
+        android.os.Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
+    }.getOrNull()
+
+    fun mapExternalFileToGuest(absPath: String?): String? {
+        if (absPath.isNullOrBlank() || extRoot.isNullOrBlank()) return null
+        if (!absPath.startsWith("$extRoot/")) return null
+        val candidate = File(absPath)
+        if (!candidate.isFile || !candidate.canRead()) return null
+        val rel = absPath.removePrefix("$extRoot/").trimStart('/')
+        return "/tmp/gemini_app/storage/$rel"
+    }
+
+    // 1. Direct file:// URI under shared storage (zero-copy)
+    if (uri.scheme == "file") {
+        mapExternalFileToGuest(uri.path)?.let { return it }
+    }
+
+    // 2. ExternalStorageProvider primary:<relPath> (zero-copy)
+    if (uri.authority == "com.android.externalstorage.documents" && extRoot != null) {
+        val docId = runCatching { android.provider.DocumentsContract.getDocumentId(uri) }.getOrNull()
+        if (docId != null && docId.startsWith("primary:")) {
+            val rel = docId.removePrefix("primary:").trimStart('/')
+            mapExternalFileToGuest("$extRoot/$rel")?.let { return it }
+        }
+    }
+
+    // 3. MediaStore _DATA column lookup when readable on disk (zero-copy)
+    if (uri.scheme == "content") {
+        val dataPath = runCatching {
+            context.contentResolver.query(uri, arrayOf("_data"), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()
+        mapExternalFileToGuest(dataPath)?.let { return it }
+    }
+
+    // 4. Stream-copy fallback into PRoot /tmp/agy_uploads so language_server reads directly off disk
+    return runCatching {
+        val uploadsDir = File(context.filesDir, "rootfs/tmp/agy_uploads").apply {
+            mkdirs()
+            setReadable(true, false)
+            setWritable(true, false)
+            setExecutable(true, false)
+        }
+        val safeName = displayName.replace(Regex("[/\\\\:*?\"<>|\\r\\n]+"), "_").ifBlank { "upload.bin" }
+        val tag = if (size >= 0L) "${size}_" else "${System.currentTimeMillis()}_"
+        val destFile = File(uploadsDir, "$tag$safeName")
+        if (!destFile.isFile || (size > 0L && destFile.length() != size)) {
+            val tmpFile = File(uploadsDir, "${destFile.name}.part")
+            context.contentResolver.openInputStream(uri)?.use { inp ->
+                tmpFile.outputStream().use { out ->
+                    inp.copyTo(out, bufferSize = 64 * 1024)
+                }
+            } ?: return ""
+            if (destFile.exists()) destFile.delete()
+            if (!tmpFile.renameTo(destFile)) {
+                tmpFile.copyTo(destFile, overwrite = true)
+                tmpFile.delete()
+            }
+            destFile.setReadable(true, false)
+        }
+        "/tmp/agy_uploads/${destFile.name}"
+    }.getOrDefault("")
 }

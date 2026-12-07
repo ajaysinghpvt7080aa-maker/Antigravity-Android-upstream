@@ -43,9 +43,9 @@ class JetskiFrontendModeManager(
      * Checks whether a validated bundle already exists in app storage or in any configured
      * local discovery paths. When found, automatically activates [FrontendUiMode.IMPORTED_JETSKI_WEB].
      */
-    fun initializeFromStorage(): FrontendHostState {
+    fun initializeFromStorage(verifyMainJsContent: Boolean = false): FrontendHostState {
         if (bundleStorageFile.exists() && bundleStorageFile.length() > 0) {
-            val (res, bundle) = bundleLoader.validateAndOpen(bundleStorageFile)
+            val (res, bundle) = bundleLoader.validateAndOpen(bundleStorageFile, verifyMainJsContent = verifyMainJsContent)
             if (res is BundleValidationResult.Valid && bundle != null) {
                 loadedBundle = bundle
                 _state.value = FrontendHostState(

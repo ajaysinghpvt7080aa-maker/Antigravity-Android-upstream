@@ -1,9 +1,12 @@
 package dev.agentic.core.network.hub
 
 import dev.agentic.core.network.jetski.GrpcWebFrameCodec
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.EOFException
@@ -100,8 +103,7 @@ internal class LocalStreamProxyServer(
 
                 val contentLength = headers.entries
                     .firstOrNull { it.key.equals("content-length", ignoreCase = true) }
-                    ?.value?.toIntOrNull() ?: 0
-                val bodyBytes = if (contentLength > 0) readExact(input, contentLength) else ByteArray(0)
+                    ?.value?.toLongOrNull() ?: 0L
 
                 val config = connectionManager.getActiveConfig()
                 val client = connectionManager.getActiveHttpClient()
@@ -114,16 +116,41 @@ internal class LocalStreamProxyServer(
                     return
                 }
 
-                // Long-lived stream: disable socket timeout once request is read.
+                // Long-lived stream / large upload: disable socket timeout once headers are read.
                 sock.soTimeout = 0
 
                 val contentType = headers.entries
                     .firstOrNull { it.key.equals("content-type", ignoreCase = true) }
                     ?.value ?: GrpcWebFrameCodec.CONTENT_TYPE_GRPC_WEB_JSON
+                val mediaType = contentType.toMediaTypeOrNull()
+
+                val requestBody: RequestBody = if (contentLength > 2L * 1024L * 1024L) {
+                    // Stream large payloads (up to 500MB+) directly without buffering into a giant ByteArray
+                    object : RequestBody() {
+                        override fun contentType(): MediaType? = mediaType
+                        override fun contentLength(): Long = contentLength
+                        override fun isOneShot(): Boolean = true
+                        override fun writeTo(sink: BufferedSink) {
+                            val buf = ByteArray(64 * 1024)
+                            var remaining = contentLength
+                            while (remaining > 0L) {
+                                val toRead = minOf(remaining, buf.size.toLong()).toInt()
+                                val n = input.read(buf, 0, toRead)
+                                if (n < 0) throw EOFException("Unexpected EOF streaming request body")
+                                sink.write(buf, 0, n)
+                                remaining -= n
+                            }
+                            sink.flush()
+                        }
+                    }
+                } else {
+                    val bodyBytes = if (contentLength > 0L) readExact(input, contentLength.toInt()) else ByteArray(0)
+                    bodyBytes.toRequestBody(mediaType)
+                }
 
                 val reqBuilder = Request.Builder()
                     .url("${config.baseUrl}$path")
-                    .post(bodyBytes.toRequestBody(contentType.toMediaTypeOrNull()))
+                    .post(requestBody)
 
                 for ((name, value) in headers) {
                     if (!name.equals("host", ignoreCase = true) &&
@@ -141,6 +168,7 @@ internal class LocalStreamProxyServer(
 
                 val streamingClient = client.newBuilder()
                     .readTimeout(0, TimeUnit.MILLISECONDS)
+                    .writeTimeout(0, TimeUnit.MILLISECONDS)
                     .build()
                 val call = streamingClient.newCall(reqBuilder.build())
                 try {

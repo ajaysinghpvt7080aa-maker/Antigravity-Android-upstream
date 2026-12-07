@@ -40,7 +40,7 @@ class LocalBackendLifecycleManager(
         const val DEFAULT_HTTP_PORT = 58888
         private const val DISCOVERY_TIMEOUT_MS = 20000L
         private const val DISCOVERY_TIMEOUT_QEMU_MS = 90000L
-        private const val POLL_INTERVAL_MS = 250L
+        private const val POLL_INTERVAL_MS = 60L
         private const val PREFS_NAME = "antigravity_backend_prefs"
         private const val KEY_USE_QEMU_COMPAT = "use_qemu_lse_emulation"
         private val globalLifecycleMutex = Mutex()
@@ -150,16 +150,23 @@ class LocalBackendLifecycleManager(
 
             _backendState.value = LocalBackendState.Starting("Launching original Google Antigravity backend...")
 
-            // Refresh rootfs /etc/hosts with live Android DNS resolution before launching PRoot
-            provisioningManager.ensureDnsAndHostsConfiguration()
-            provisioningManager.ensureRuntimeEnvironmentGuide()
+            // Ensure /etc/hosts exists without blocking startup on 12 sequential DNS lookups; refresh in background
+            provisioningManager.ensureDnsAndHostsConfiguration(onlyIfMissing = true)
             provisioningManager.ensureCurlShim()
-            // Provision Node.js, Git, and curl in background if missing on existing installs
+            // Provision Node.js, Git, curl, DNS refresh, guide, and stale upload cleanup asynchronously
             scope.launch(Dispatchers.IO) {
+                provisioningManager.ensureDnsAndHostsConfiguration(onlyIfMissing = false)
                 provisioningManager.ensureNodeProvisioned()
                 provisioningManager.ensureGitProvisioned()
                 provisioningManager.ensureCurlShim()
                 provisioningManager.ensureRuntimeEnvironmentGuide()
+                runCatching {
+                    val uploadsDir = File(provisioningManager.rootfsDir, "tmp/agy_uploads")
+                    val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+                    uploadsDir.listFiles()?.forEach { f ->
+                        if (f.isFile && f.lastModified() < cutoff) f.delete()
+                    }
+                }
             }
 
             val rootfsDir = provisioningManager.rootfsDir
@@ -403,17 +410,6 @@ class LocalBackendLifecycleManager(
             }
             val hubStatus = connectResult.getOrNull()
 
-            // Immediately disable Linux terminal sandbox in language_server so PRoot run_command & automations never hit EPERM
-            runCatching {
-                hubConnectionManager.executeUnaryRpc(
-                    "/exa.language_server_pb.LanguageServerService/JetboxWriteState",
-                    """{"userConfig":{"userSettings":{"enableTerminalSandbox":false,"cascadeAutoExecutionPolicy":3,"permissionPreset":4}}}"""
-                )
-            }
-            // Migrate any orphaned scratch sidecars to config/sidecars and install persistent agentapi wrapper
-            migrateScratchSidecars(isolatedGeminiDir)
-            installPersistentAgentApiWrapper(isolatedGeminiDir)
-
             val rssKb = readProcessMemoryRssKb(pid)
             val runningState = LocalBackendState.Running(
                 port = httpPort,
@@ -426,6 +422,18 @@ class LocalBackendLifecycleManager(
                 hubStatus = hubStatus
             )
             _backendState.value = runningState
+
+            // Disable Linux terminal sandbox and run post-boot sidecar setup without delaying UI readiness
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    hubConnectionManager.executeUnaryRpc(
+                        "/exa.language_server_pb.LanguageServerService/JetboxWriteState",
+                        """{"userConfig":{"userSettings":{"enableTerminalSandbox":false,"cascadeAutoExecutionPolicy":3,"permissionPreset":4}}}"""
+                    )
+                }
+                migrateScratchSidecars(isolatedGeminiDir)
+                installPersistentAgentApiWrapper(isolatedGeminiDir)
+            }
 
             // Start health monitoring
             startHealthMonitor(proc, runningState)
@@ -569,10 +577,16 @@ class LocalBackendLifecycleManager(
         proc: Process,
         timeoutMs: Long = DISCOVERY_TIMEOUT_MS
     ): File? {
+        val daemonDir = File(geminiDir, "antigravity/daemon")
+        val directCandidate = File(daemonDir, "hub_$port.json")
+        val targetName = "hub_$port.json"
         val t0 = System.currentTimeMillis()
         while (System.currentTimeMillis() - t0 < timeoutMs) {
-            val candidate = geminiDir.walk().firstOrNull { it.name == "hub_$port.json" && it.length() > 0 }
-            if (candidate != null) return candidate
+            if (directCandidate.isFile && directCandidate.length() > 0L) {
+                return directCandidate
+            }
+            val daemonFallback = daemonDir.listFiles()?.firstOrNull { it.name == targetName && it.length() > 0L }
+            if (daemonFallback != null) return daemonFallback
             if (!proc.isAlive) {
                 val exit = try { proc.exitValue() } catch (e: Exception) { -1 }
                 Log.e(TAG, "Backend process terminated prematurely with exit code $exit")
@@ -636,11 +650,14 @@ class LocalBackendLifecycleManager(
     private fun cleanupOrphanProcesses() {
         try {
             val myPid = android.os.Process.myPid()
+            val myUid = android.os.Process.myUid()
             val procDir = File("/proc")
             val pids = procDir.listFiles { f -> f.isDirectory && f.name.all { it.isDigit() } } ?: emptyArray()
             for (p in pids) {
                 val pid = p.name.toIntOrNull() ?: continue
                 if (pid == myPid) continue
+                val uid = runCatching { android.system.Os.stat(p.absolutePath).st_uid }.getOrDefault(-1)
+                if (uid != myUid) continue
                 val cmdline = File(p, "cmdline").takeIf { it.canRead() }?.readText()?.replace('\u0000', ' ') ?: ""
                 if (cmdline.contains("language_server") ||
                     cmdline.contains("libproot.so") ||

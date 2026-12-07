@@ -63,7 +63,8 @@ data class JetskiPatchReport(
     val avatarSpacerFixed: Boolean,
     val appVersionMatched: Boolean,
     val newestFirstFixed: Boolean,
-    val orchestratorMergedMatched: Boolean
+    val orchestratorMergedMatched: Boolean,
+    val uploadLimitMatched: Boolean = false
 ) {
     fun missingCorePatches(): List<String> = buildList {
         if (!cloudHierarchyMatched) add("cloudHierarchy")
@@ -231,7 +232,7 @@ class JetskiBundleLoader {
 
         private fun diskPatchedMainJsFile(): File? {
             val dir = backingFile.parentFile ?: return null
-            return File(dir, "${backingFile.name}.patched_v130_p2_${backingFile.length()}_${backingFile.lastModified()}.js")
+            return File(dir, "${backingFile.name}.patched_v130_p3_500mb_${backingFile.length()}_${backingFile.lastModified()}.js")
         }
 
         @Synchronized
@@ -445,6 +446,68 @@ class JetskiBundleLoader {
                     }
                 }
             }
+            var uploadLimitMatched = false
+            run {
+                // 1. Attachment validator (yPb & zPb): raise 1MB/10MB/20MB upload caps to 500MB (524288000 bytes)
+                val fileLimitAnchor = "File size exceeds 20MB limit"
+                val fPos = text.indexOf(fileLimitAnchor)
+                if (fPos >= 0) {
+                    val start = maxOf(0, fPos - 3500)
+                    val end = minOf(text.length, fPos + 200)
+                    var slice = text.substring(start, end)
+                    slice = slice
+                        .replace(">20971520", ">524288000")
+                        .replace(">10485760", ">524288000")
+                        .replace(">1048576", ">524288000")
+                        .replace("20MB limit", "500MB limit")
+                        .replace("10MB limit", "500MB limit")
+                        .replace("1MB limit", "500MB limit")
+                    text = text.substring(0, start) + slice + text.substring(end)
+                    uploadLimitMatched = true
+                }
+                // 2. Data-URL image check (20 MB)
+                val imgAnchor = "Image exceeds the 20 MB maximum size"
+                val iPos = text.indexOf(imgAnchor)
+                if (iPos >= 0) {
+                    val start = maxOf(0, iPos - 220)
+                    val end = minOf(text.length, iPos + 220)
+                    var slice = text.substring(start, end)
+                    slice = slice
+                        .replace("20971520", "524288000")
+                        .replace("62914560", "1572864000")
+                        .replace("20 MB maximum size", "500 MB maximum size")
+                    text = text.substring(0, start) + slice + text.substring(end)
+                }
+                // 3. Folder attachment limits (20MB)
+                val folderAnchor = "Folder is larger than 20MB"
+                var fldPos = text.indexOf(folderAnchor)
+                while (fldPos >= 0) {
+                    val start = maxOf(0, fldPos - 80)
+                    val end = minOf(text.length, fldPos + folderAnchor.length + 4)
+                    var slice = text.substring(start, end)
+                    slice = slice
+                        .replace(">20971520", ">524288000")
+                        .replace("20MB", "500MB")
+                    text = text.substring(0, start) + slice + text.substring(end)
+                    fldPos = text.indexOf(folderAnchor, start + slice.length)
+                }
+                // 4. Clip/dictation byte accumulator (20MB)
+                text = text
+                    .replace("d+a.bytes>20971520", "d+a.bytes>524288000")
+                    .replace("this.bytes+a>20971520", "this.bytes+a>524288000")
+                // 5. Large file display limit (200MB -> 500MB)
+                val dispAnchor = "File exceeds the 200MB display limit"
+                val dPos = text.indexOf(dispAnchor)
+                if (dPos >= 0) {
+                    val start = maxOf(0, dPos - 80)
+                    val end = minOf(text.length, dPos + dispAnchor.length + 10)
+                    var slice = text.substring(start, end)
+                    slice = slice
+                        .replace(">209715200", ">524288000")
+                        .replace("200MB display limit", "500MB display limit")
+                    text = text.substring(0, start) + slice + text.substring(end)
+                }
+            }
             val report = JetskiPatchReport(
                 splitMatched = splitMatched,
                 cloudHierarchyMatched = cloudHierarchyMatched,
@@ -456,13 +519,14 @@ class JetskiBundleLoader {
                 avatarSpacerFixed = avatarSpacerFixed,
                 appVersionMatched = appVersionMatched,
                 newestFirstFixed = newestFirstFixed,
-                orchestratorMergedMatched = orchestratorMergedMatched
+                orchestratorMergedMatched = orchestratorMergedMatched,
+                uploadLimitMatched = uploadLimitMatched
             )
             lastPatchReport = report
             runCatching {
                 android.util.Log.i(
                     "JetskiBundleLoader",
-                    "patchMainJsForMobile: split=$splitMatched cloud=$cloudHierarchyMatched browserAux=$browserAuxMatched menuMobile=$menuMobileMatched finalFocus=$modelFinalFocusMatched hideEffortFixed=$hideThinkingEffortFixed avatarSpacerFixed=$avatarSpacerFixed appVersion=$appVersionMatched newestFirstFixed=$newestFirstFixed chevron=$chevronMatched orchestrator=$orchestratorMergedMatched"
+                    "patchMainJsForMobile: split=$splitMatched cloud=$cloudHierarchyMatched browserAux=$browserAuxMatched menuMobile=$menuMobileMatched finalFocus=$modelFinalFocusMatched hideEffortFixed=$hideThinkingEffortFixed avatarSpacerFixed=$avatarSpacerFixed appVersion=$appVersionMatched newestFirstFixed=$newestFirstFixed chevron=$chevronMatched orchestrator=$orchestratorMergedMatched upload500MB=$uploadLimitMatched"
                 )
                 val missing = report.missingCorePatches()
                 if (missing.isNotEmpty()) {
@@ -1938,7 +2002,9 @@ class JetskiBundleLoader {
                 append("      try {\n")
                 append("        const url = typeof input === 'string' ? input : (input && input.url ? input.url : String(input));\n")
                 append("        let useStreamProxy = false;\n")
-                append("        if (url.indexOf('/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates') !== -1) {\n")
+                append("        const bodyByteLen = init && init.body ? (init.body.byteLength ?? init.body.length ?? 0) : 0;\n")
+                append("        const isLargeLsPost = url.indexOf('/exa.language_server_pb.LanguageServerService/') !== -1 && bodyByteLen > 32768;\n")
+                append("        if (url.indexOf('/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates') !== -1 || isLargeLsPost) {\n")
                 append("          const sp = window.__ANTIGRAVITY_ANDROID_BRIDGE__?.getStreamProxyPort?.() || 0;\n")
                 append("          if (sp > 0) {\n")
                 append("            const parsed = new URL(url, window.location.origin);\n")
@@ -2072,7 +2138,17 @@ class JetskiBundleLoader {
                 append("    if (!window.electronNative) {\n")
                 append("      window.electronNative = {\n")
                 append("        getZoomLevel: () => 1.0,\n")
-                append("        getPathForFile: (file) => (file && (file.path || file.name)) || '',\n")
+                append("        getPathForFile: (file) => {\n")
+                append("          if (!file) return '';\n")
+                append("          if (file.path) return file.path;\n")
+                append("          try {\n")
+                append("            if (bridge && bridge.resolvePickedFilePath) {\n")
+                append("              const resolved = bridge.resolvePickedFilePath(file.name || '', Number(file.size || 0));\n")
+                append("              if (resolved) return resolved;\n")
+                append("            }\n")
+                append("          } catch (e) {}\n")
+                append("          return '';\n")
+                append("        },\n")
                 append("        setTitleBarOverlay: () => Promise.resolve(),\n")
                 append("        minimize: () => Promise.resolve(),\n")
                 append("        maximize: () => Promise.resolve(),\n")

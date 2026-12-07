@@ -310,11 +310,15 @@ fun AppNavigationScaffold(
         )
     }
 
+    val isProvisionedCached = androidx.compose.runtime.remember(provisioningManager, localBackendState, setupCompleted) {
+        provisioningManager?.isProvisioned() == true
+    }
+
     if (provisioningManager != null &&
         !setupSkipped &&
         !setupCompleted &&
         hostState.activeMode != FrontendUiMode.REMOTE_HOST &&
-        (!provisioningManager.isProvisioned() || !hostState.hasValidBundle)
+        (!isProvisionedCached || !hostState.hasValidBundle)
     ) {
         SetupWizardScreen(
             provisioningManager = provisioningManager,
@@ -328,8 +332,10 @@ fun AppNavigationScaffold(
         return
     }
 
+    val isWebFrontendActive = hostState.activeMode == FrontendUiMode.IMPORTED_JETSKI_WEB ||
+        hostState.activeMode == FrontendUiMode.REMOTE_HOST
     if (localBackendState is LocalBackendLifecycleManager.LocalBackendState.Provisioning ||
-        localBackendState is LocalBackendLifecycleManager.LocalBackendState.Starting
+        (localBackendState is LocalBackendLifecycleManager.LocalBackendState.Starting && !isWebFrontendActive)
     ) {
         SettingThingsUpLoadingScreen(state = localBackendState)
         return

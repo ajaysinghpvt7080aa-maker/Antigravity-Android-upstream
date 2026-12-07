@@ -191,19 +191,19 @@ class MainActivity : ComponentActivity() {
                                 Log.w(TAG, "Bundled jetski-bundle.zip not present in assets or extraction failed: ${e.message}")
                             }
                         }
-                        modeManager.initializeFromStorage()
+                        modeManager.initializeFromStorage(verifyMainJsContent = false)
                         val bundleSourceFile = File(filesDir, "jetski-bundle.source")
-                        if (provisioningManager.isProvisioned()) {
-                            val expectedSourceTag = "${provisioningManager.backendBinary.length()}:${provisioningManager.backendBinary.lastModified()}"
-                            val currentSourceTag = runCatching { bundleSourceFile.readText().trim() }.getOrNull()
-                            if (modeManager.currentBundle() == null || currentSourceTag != expectedSourceTag) {
-                                runCatching {
-                                    provisioningManager.backendBinary.inputStream().use { stream ->
-                                        modeManager.importBundleFromStream(stream, provisioningManager.backendBinary.name)
-                                    }
-                                    bundleSourceFile.writeText(expectedSourceTag)
-                                    Log.i(TAG, "Synchronized jetski-bundle.zip from provisioned backend ($expectedSourceTag)")
+                        val backendBin = provisioningManager.backendBinary
+                        val expectedSourceTag = if (backendBin.isFile) "${backendBin.length()}:${backendBin.lastModified()}" else null
+                        val currentSourceTag = runCatching { bundleSourceFile.readText().trim() }.getOrNull()
+                        val needsBundleSync = expectedSourceTag != null && (modeManager.currentBundle() == null || currentSourceTag != expectedSourceTag)
+                        if (needsBundleSync && provisioningManager.isProvisioned()) {
+                            runCatching {
+                                backendBin.inputStream().use { stream ->
+                                    modeManager.importBundleFromStream(stream, backendBin.name)
                                 }
+                                bundleSourceFile.writeText(expectedSourceTag!!)
+                                Log.i(TAG, "Synchronized jetski-bundle.zip from provisioned backend ($expectedSourceTag)")
                             }
                         }
                         if (modeManager.currentBundle() != null) {
@@ -214,18 +214,21 @@ class MainActivity : ComponentActivity() {
 
                     // Automatically start standalone on-device engine only when already provisioned
                     kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                        if (provisioningManager.isProvisioned()) {
-                            runCatching {
-                                dev.agentic.core.network.hub.GitWorkspaceManager.materializeGitCredentials(
-                                    rootfsDir = provisioningManager.rootfsDir,
-                                    pat = secretStorage.getGitPat(),
-                                    sshPrivateKey = secretStorage.getSshPrivateKey(),
-                                    gitUserName = secretStorage.getGitUserName(),
-                                    gitUserEmail = secretStorage.getGitUserEmail()
-                                )
+                        val provisioned = provisioningManager.isProvisioned()
+                        if (provisioned) {
+                            launch {
+                                runCatching {
+                                    dev.agentic.core.network.hub.GitWorkspaceManager.materializeGitCredentials(
+                                        rootfsDir = provisioningManager.rootfsDir,
+                                        pat = secretStorage.getGitPat(),
+                                        sshPrivateKey = secretStorage.getSshPrivateKey(),
+                                        gitUserName = secretStorage.getGitUserName(),
+                                        gitUserEmail = secretStorage.getGitUserEmail()
+                                    )
+                                }
                             }
                         }
-                        if (rpcHandler.backendMode == BackendMode.STANDALONE_IN_APP_BACKEND && provisioningManager.isProvisioned()) {
+                        if (rpcHandler.backendMode == BackendMode.STANDALONE_IN_APP_BACKEND && provisioned) {
                             Log.i(TAG, "Mode B active: auto-starting standalone on-device backend...")
                             val result = lifecycleManager.startBackend()
                             if (result.isSuccess) {

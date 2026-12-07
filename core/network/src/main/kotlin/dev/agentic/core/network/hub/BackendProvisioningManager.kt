@@ -98,6 +98,7 @@ class BackendProvisioningManager(private val context: Context) {
     val rootfsDir: File get() = File(context.filesDir, "rootfs")
     val backendBinary: File get() = File(rootfsDir, "usr/bin/language_server")
     val backendVersionFile: File get() = File(rootfsDir, "usr/bin/language_server.version")
+    private val backendVerifiedFile: File get() = File(rootfsDir, "usr/bin/language_server.verified")
     val tmpDir: File get() = File(context.filesDir, "tmp")
 
     /**
@@ -197,6 +198,15 @@ class BackendProvisioningManager(private val context: Context) {
         if (fp == cachedBinaryFingerprint && cachedBinaryValid) {
             return true
         }
+        val shortFp = "${file.length()}:${file.lastModified()}"
+        if (file == backendBinary && backendVerifiedFile.isFile) {
+            val savedFp = runCatching { backendVerifiedFile.readText().trim() }.getOrNull()
+            if (savedFp == shortFp) {
+                cachedBinaryFingerprint = fp
+                cachedBinaryValid = true
+                return true
+            }
+        }
         val isElfArm64 = runCatching {
             file.inputStream().use { inp ->
                 val hdr = ByteArray(20)
@@ -217,6 +227,7 @@ class BackendProvisioningManager(private val context: Context) {
         if (valid && file == backendBinary) {
             cachedBinaryFingerprint = fp
             cachedBinaryValid = true
+            runCatching { backendVerifiedFile.writeText(shortFp) }
         }
         return valid
     }
@@ -282,13 +293,14 @@ class BackendProvisioningManager(private val context: Context) {
             ensureCaCertificates()
 
             // 1.2 Ensure static hosts and DNS configuration for unprivileged PRoot networking
-            ensureDnsAndHostsConfiguration()
+            val alreadyProvisioned = !forceRedownload && isProvisioned()
+            ensureDnsAndHostsConfiguration(onlyIfMissing = alreadyProvisioned)
 
             // 1.3 Ensure Python 3, Node.js, and Git ARM64 runtimes are provisioned inside rootfs.
             // Fast path: on existing installs (auto-start), never block startup for up to 120s on apt-get or
             // runtime downloads; LocalBackendLifecycleManager provisions missing tools asynchronously in background.
             ensureCurlShim()
-            val shouldProvisionToolchainsSync = forceRedownload || !isProvisioned()
+            val shouldProvisionToolchainsSync = forceRedownload || !alreadyProvisioned
             if (shouldProvisionToolchainsSync) {
                 ensurePythonProvisioned(onProgress)
                 ensureNodeProvisioned(onProgress)
@@ -804,11 +816,14 @@ class BackendProvisioningManager(private val context: Context) {
      * so that Go's runtime resolver can reach OAuth and companion services directly over TCP
      * without relying on Android-blocked UDP port 53 sockets.
      */
-    fun ensureDnsAndHostsConfiguration() {
+    fun ensureDnsAndHostsConfiguration(onlyIfMissing: Boolean = false) {
         try {
             val etcDir = File(rootfsDir, "etc").apply { mkdirs() }
             val resolvConf = File(etcDir, "resolv.conf")
             val hostsFile = File(etcDir, "hosts")
+            if (onlyIfMissing && hostsFile.isFile && hostsFile.length() > 100L && resolvConf.isFile) {
+                return
+            }
 
             val targetHosts = listOf(
                 "oauth2.googleapis.com" to "142.250.70.170",
@@ -1298,8 +1313,14 @@ except Exception as e:
 
             val geminiRoot = File(rootfsDir, "tmp/gemini_app").apply { mkdirs() }
             val antigravityRoot = File(geminiRoot, "antigravity").apply { mkdirs() }
-            File(geminiRoot, "GEMINI.md").writeText(guide)
-            File(antigravityRoot, "GEMINI.md").writeText(guide)
+            val rootGuide = File(geminiRoot, "GEMINI.md")
+            val agyGuide = File(antigravityRoot, "GEMINI.md")
+            if (!rootGuide.isFile || runCatching { rootGuide.readText() }.getOrNull() != guide) {
+                rootGuide.writeText(guide)
+            }
+            if (!agyGuide.isFile || runCatching { agyGuide.readText() }.getOrNull() != guide) {
+                agyGuide.writeText(guide)
+            }
             Log.i(TAG, "Updated runtime environment guide at GEMINI.md")
         } catch (e: Exception) {
             Log.w(TAG, "Failed to write GEMINI.md (non-fatal): ${e.message}")
