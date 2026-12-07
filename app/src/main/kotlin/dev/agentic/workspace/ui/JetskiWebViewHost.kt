@@ -1014,6 +1014,19 @@ fun JetskiWebViewHost(
                             ?: return ""
                         return resolvePickedUriToPRootGuestPath(context, uri, cleanName, size)
                     }
+
+                    @JavascriptInterface
+                    fun getAccountProfileJson(): String {
+                        val conn = requestInterceptor.hubConnectionStateFlow?.value
+                        val connected = conn is dev.agentic.core.network.hub.HubConnectionState.Connected
+                        val status = (conn as? dev.agentic.core.network.hub.HubConnectionState.Connected)?.status
+                        return JSONObject().apply {
+                            put("connected", connected)
+                            put("name", status?.userName.orEmpty())
+                            put("email", status?.userEmail.orEmpty())
+                            put("profilePictureUrl", status?.profilePictureUrl.orEmpty())
+                        }.toString()
+                    }
                 },
                 "__ANTIGRAVITY_ANDROID_BRIDGE__"
             )

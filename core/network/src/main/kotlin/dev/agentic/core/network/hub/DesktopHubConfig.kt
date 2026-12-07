@@ -65,6 +65,7 @@ data class HubServerStatus(
     val serverVersion: String? = null,
     val userName: String? = null,
     val userEmail: String? = null,
+    val profilePictureUrl: String? = null,
     val planName: String? = null,
     val teamsTier: String? = null,
     val availablePromptCredits: Long? = null,

@@ -1075,12 +1075,120 @@ class JetskiBundleLoader {
               body.agy-layout-phone [data-main-content-header="true"] {
                 min-width: 0 !important;
                 max-width: 100vw !important;
+                height: 48px !important;
+                min-height: 48px !important;
                 overflow: hidden !important;
                 box-sizing: border-box !important;
               }
-              body.agy-layout-phone [data-main-content-header="true"] > div {
-                min-width: 0 !important;
-                gap: 2px !important;
+              body.agy-layout-phone [data-main-content-header="true"] > * {
+                opacity: 0 !important;
+                visibility: hidden !important;
+                pointer-events: none !important;
+              }
+              body.agy-layout-phone:not(:has([data-main-content-header="true"])) [data-main-content-body="true"] {
+                padding-top: 48px !important;
+              }
+              body.agy-layout-phone .agy-shell .relative > div.absolute.left-0.top-0.z-50:has([data-testid="sidebar-toggle"]),
+              body.agy-layout-phone .agy-shell .relative > div.absolute.left-0.top-0.z-50:has([data-testid="app-logo-menu-trigger"]),
+              body.agy-layout-phone:not(:has([data-aux-pane-open="true"], [data-side-panel-open="true"])) .agy-shell .relative > div.absolute.right-0.z-50:has([data-testid="toggle-aux-sidebar"]) {
+                opacity: 0 !important;
+                visibility: hidden !important;
+                pointer-events: none !important;
+              }
+              #agy-simple-topbar {
+                display: none;
+              }
+              body.agy-layout-phone #agy-simple-topbar {
+                display: flex !important;
+                position: fixed !important;
+                top: var(--ag-status-bar-top, 0px) !important;
+                left: 0 !important;
+                right: 0 !important;
+                height: 48px !important;
+                padding: 0 16px !important;
+                align-items: center !important;
+                justify-content: space-between !important;
+                background-color: var(--background, #000000) !important;
+                border-bottom: 1px solid rgba(255, 255, 255, 0.10) !important;
+                z-index: 35 !important;
+                box-sizing: border-box !important;
+              }
+              body.agy-layout-phone.agy-hide-topbar #agy-simple-topbar {
+                display: none !important;
+              }
+              body.agy-layout-phone:not(.dark) #agy-simple-topbar {
+                background-color: var(--background, #ffffff) !important;
+                border-bottom: 1px solid rgba(0, 0, 0, 0.08) !important;
+              }
+              #agy-topbar-menu-btn {
+                width: 36px;
+                height: 36px;
+                border-radius: 10px;
+                border: none;
+                background: transparent;
+                color: var(--foreground, #ffffff);
+                display: inline-flex;
+                align-items: center;
+                justify-content: flex-start;
+                padding: 0;
+                cursor: pointer;
+              }
+              body.agy-layout-phone:not(.dark) #agy-topbar-menu-btn {
+                color: var(--foreground, #111111);
+              }
+              #agy-topbar-avatar-btn {
+                position: relative;
+                width: 34px;
+                height: 34px;
+                border-radius: 9999px;
+                border: 1px solid rgba(255, 255, 255, 0.18);
+                background: #27272a;
+                color: #ffffff;
+                padding: 0;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                cursor: pointer;
+                overflow: visible;
+                flex-shrink: 0;
+              }
+              body.agy-layout-phone:not(.dark) #agy-topbar-avatar-btn {
+                border-color: rgba(0, 0, 0, 0.14);
+                background: #e4e4e7;
+                color: #111111;
+              }
+              #agy-topbar-avatar-img {
+                width: 100%;
+                height: 100%;
+                border-radius: 9999px;
+                object-fit: cover;
+                display: none;
+              }
+              #agy-topbar-avatar-fallback {
+                font-size: 13px;
+                font-weight: 600;
+                line-height: 1;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                width: 100%;
+                height: 100%;
+                border-radius: 9999px;
+              }
+              #agy-topbar-avatar-dot {
+                position: absolute;
+                top: -1px;
+                right: -1px;
+                width: 11px;
+                height: 11px;
+                border-radius: 9999px;
+                background: #00d27a;
+                border: 2px solid var(--background, #000000);
+                box-sizing: border-box;
+                display: none;
+              }
+              body.agy-layout-phone:not(.dark) #agy-topbar-avatar-dot {
+                border-color: var(--background, #ffffff);
               }
               /* Improve scroll & render performance on large Markdown files */
               .prose pre, .prose code, [data-testid="aux-pane-split"] pre, .shiki {
@@ -3311,6 +3419,103 @@ class JetskiBundleLoader {
                 append("          header.appendChild(note);\n")
                 append("        }\n")
                 append("        ensureHostSettingsButton(sb);\n")
+                append("        ensureSimpleTopBar(sb);\n")
+                append("      }\n")
+                append("      function ensureSimpleTopBar(sb) {\n")
+                append("        try {\n")
+                append("          if (document.body) {\n")
+                append("            document.body.classList.toggle('agy-hide-topbar', location.pathname === '/onboarding');\n")
+                append("          }\n")
+                append("          const shell = document.querySelector('.agy-shell') || document.body;\n")
+                append("          if (!shell) return;\n")
+                append("          let bar = document.getElementById('agy-simple-topbar');\n")
+                append("          if (!bar) {\n")
+                append("            bar = document.createElement('div');\n")
+                append("            bar.id = 'agy-simple-topbar';\n")
+                append("            const leftBtn = document.createElement('button');\n")
+                append("            leftBtn.id = 'agy-topbar-menu-btn';\n")
+                append("            leftBtn.type = 'button';\n")
+                append("            leftBtn.setAttribute('aria-label', 'Menu');\n")
+                append("            leftBtn.innerHTML = '<svg width=\"22\" height=\"22\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.3\" stroke-linecap=\"round\"><line x1=\"3\" y1=\"6.5\" x2=\"20\" y2=\"6.5\"/><line x1=\"3\" y1=\"12\" x2=\"14\" y2=\"12\"/><line x1=\"3\" y1=\"17.5\" x2=\"9\" y2=\"17.5\"/></svg>';\n")
+                append("            leftBtn.addEventListener('click', (ev) => {\n")
+                append("              ev.preventDefault(); ev.stopPropagation();\n")
+                append("              agyHaptic('tick');\n")
+                append("              toggleSidebarSafely();\n")
+                append("            });\n")
+                append("            const rightBtn = document.createElement('button');\n")
+                append("            rightBtn.id = 'agy-topbar-avatar-btn';\n")
+                append("            rightBtn.type = 'button';\n")
+                append("            rightBtn.setAttribute('aria-label', 'Account & Settings');\n")
+                append("            const img = document.createElement('img');\n")
+                append("            img.id = 'agy-topbar-avatar-img';\n")
+                append("            img.alt = 'Profile';\n")
+                append("            img.referrerPolicy = 'no-referrer';\n")
+                append("            const fb = document.createElement('span');\n")
+                append("            fb.id = 'agy-topbar-avatar-fallback';\n")
+                append("            fb.innerHTML = '<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 20c0-4 3.6-7 8-7s8 3 8 7\"/></svg>';\n")
+                append("            const dot = document.createElement('span');\n")
+                append("            dot.id = 'agy-topbar-avatar-dot';\n")
+                append("            img.addEventListener('error', () => { img.style.display = 'none'; fb.style.display = 'inline-flex'; });\n")
+                append("            img.addEventListener('load', () => { if (img.naturalWidth > 0) { img.style.display = 'block'; fb.style.display = 'none'; } });\n")
+                append("            let avatarHoldTimer = null;\n")
+                append("            let avatarHoldTriggered = false;\n")
+                append("            rightBtn.addEventListener('pointerdown', () => {\n")
+                append("              avatarHoldTriggered = false;\n")
+                append("              if (avatarHoldTimer) clearTimeout(avatarHoldTimer);\n")
+                append("              avatarHoldTimer = setTimeout(() => {\n")
+                append("                avatarHoldTriggered = true;\n")
+                append("                agyHaptic('confirm');\n")
+                append("                try { window.__ANTIGRAVITY_ANDROID_BRIDGE__?.openNativeControls?.(); } catch (e) {}\n")
+                append("              }, 1400);\n")
+                append("            });\n")
+                append("            const clearAvatarHold = () => { if (avatarHoldTimer) { clearTimeout(avatarHoldTimer); avatarHoldTimer = null; } };\n")
+                append("            rightBtn.addEventListener('pointerup', clearAvatarHold);\n")
+                append("            rightBtn.addEventListener('pointercancel', clearAvatarHold);\n")
+                append("            rightBtn.addEventListener('pointerleave', clearAvatarHold);\n")
+                append("            rightBtn.addEventListener('click', (ev) => {\n")
+                append("              ev.preventDefault(); ev.stopPropagation();\n")
+                append("              if (avatarHoldTriggered) return;\n")
+                append("              agyHaptic('tick');\n")
+                append("              const sbNow = document.querySelector('.agy-shell .flex-1 [data-testid=sidebar-split] > .flex:first-child');\n")
+                append("              const settingsBtn = findSidebarSettingsBtn(sbNow) || findSidebarSettingsBtn(document);\n")
+                append("              if (settingsBtn) settingsBtn.click();\n")
+                append("              else try { window.__ANTIGRAVITY_ANDROID_BRIDGE__?.openNativeControls?.(); } catch (e) {}\n")
+                append("            });\n")
+                append("            rightBtn.appendChild(img);\n")
+                append("            rightBtn.appendChild(fb);\n")
+                append("            rightBtn.appendChild(dot);\n")
+                append("            bar.appendChild(leftBtn);\n")
+                append("            bar.appendChild(rightBtn);\n")
+                append("            shell.appendChild(bar);\n")
+                append("          }\n")
+                append("          const imgEl = document.getElementById('agy-topbar-avatar-img');\n")
+                append("          const fbEl = document.getElementById('agy-topbar-avatar-fallback');\n")
+                append("          const dotEl = document.getElementById('agy-topbar-avatar-dot');\n")
+                append("          let pic = '';\n")
+                append("          let initial = '';\n")
+                append("          let connected = false;\n")
+                append("          try {\n")
+                append("            const rawProf = window.__ANTIGRAVITY_ANDROID_BRIDGE__?.getAccountProfileJson?.();\n")
+                append("            if (rawProf) {\n")
+                append("              const p = JSON.parse(rawProf);\n")
+                append("              connected = !!p.connected;\n")
+                append("              pic = (p.profilePictureUrl || '').trim();\n")
+                append("              const nm = (p.name || p.email || '').trim();\n")
+                append("              if (nm) initial = nm.charAt(0).toUpperCase();\n")
+                append("            }\n")
+                append("          } catch (e) {}\n")
+                append("          if (!pic) {\n")
+                append("            const domImg = document.querySelector('[data-testid=\"settings-nav-item-Account\"] img, img[src*=\"googleusercontent.com\"]');\n")
+                append("            if (domImg && domImg.src) pic = domImg.src;\n")
+                append("          }\n")
+                append("          if (dotEl) dotEl.style.display = connected ? 'block' : 'none';\n")
+                append("          if (imgEl && pic && imgEl.getAttribute('data-src') !== pic) {\n")
+                append("            imgEl.setAttribute('data-src', pic);\n")
+                append("            imgEl.src = pic;\n")
+                append("          } else if (fbEl && !pic && initial && fbEl.textContent !== initial) {\n")
+                append("            fbEl.textContent = initial;\n")
+                append("          }\n")
+                append("        } catch (e) {}\n")
                 append("      }\n")
                 append("      let snowDismissTimer = null;\n")
                 append("      function setupHolidaySnowDismissAutoHide() {\n")

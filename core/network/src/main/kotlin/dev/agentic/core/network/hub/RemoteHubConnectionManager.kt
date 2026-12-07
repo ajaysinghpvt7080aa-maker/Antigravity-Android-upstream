@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -296,18 +297,24 @@ class RemoteHubConnectionManager(
         }
 
         val userStatus = root["userStatus"]?.jsonObject
+        val userInfo = userStatus?.get("userInfo")?.jsonObject
         val planStatus = userStatus?.get("planStatus")?.jsonObject
         val planInfo = planStatus?.get("planInfo")?.jsonObject
         val cascadeData = userStatus?.get("cascadeModelConfigData")?.jsonObject
         val clientConfigs = cascadeData?.get("clientModelConfigs")?.jsonArray
 
         val modelLabels = clientConfigs?.mapNotNull { it.jsonObject["label"]?.jsonPrimitive?.content } ?: emptyList()
+        val picUrl = userInfo?.get("profilePictureUrl")?.jsonPrimitive?.contentOrNull
+            ?: userStatus?.get("profilePictureUrl")?.jsonPrimitive?.contentOrNull
 
         return HubServerStatus(
             connectedAtIso = Instant.now().toString(),
             serverVersion = root["version"]?.jsonPrimitive?.content,
-            userName = userStatus?.get("name")?.jsonPrimitive?.content,
-            userEmail = userStatus?.get("email")?.jsonPrimitive?.content,
+            userName = userStatus?.get("name")?.jsonPrimitive?.contentOrNull
+                ?: userInfo?.get("name")?.jsonPrimitive?.contentOrNull,
+            userEmail = userStatus?.get("email")?.jsonPrimitive?.contentOrNull
+                ?: userInfo?.get("email")?.jsonPrimitive?.contentOrNull,
+            profilePictureUrl = picUrl,
             planName = planInfo?.get("planName")?.jsonPrimitive?.content,
             teamsTier = planInfo?.get("teamsTier")?.jsonPrimitive?.content,
             availablePromptCredits = planStatus?.get("availablePromptCredits")?.jsonPrimitive?.longOrNull,
