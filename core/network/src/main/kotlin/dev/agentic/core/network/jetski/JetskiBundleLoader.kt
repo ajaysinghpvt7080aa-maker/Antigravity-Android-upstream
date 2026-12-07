@@ -64,7 +64,8 @@ data class JetskiPatchReport(
     val appVersionMatched: Boolean,
     val newestFirstFixed: Boolean,
     val orchestratorMergedMatched: Boolean,
-    val uploadLimitMatched: Boolean = false
+    val uploadLimitMatched: Boolean = false,
+    val inlineVideoMatched: Boolean = false
 ) {
     fun missingCorePatches(): List<String> = buildList {
         if (!cloudHierarchyMatched) add("cloudHierarchy")
@@ -232,7 +233,7 @@ class JetskiBundleLoader {
 
         private fun diskPatchedMainJsFile(): File? {
             val dir = backingFile.parentFile ?: return null
-            return File(dir, "${backingFile.name}.patched_v130_p3_500mb_${backingFile.length()}_${backingFile.lastModified()}.js")
+            return File(dir, "${backingFile.name}.patched_v130_p4_inline_video_${backingFile.length()}_${backingFile.lastModified()}.js")
         }
 
         @Synchronized
@@ -508,6 +509,69 @@ class JetskiBundleLoader {
                     text = text.substring(0, start) + slice + text.substring(end)
                 }
             }
+            var inlineVideoMatched = false
+            run {
+                // 1. User message video attachment (Hhd): eagerly resolve URL and render inline playable <video controls>
+                val msgVideoAnchor = """"data-testid":w?"user-message-video-preview":void 0"""
+                val mvPos = text.indexOf(msgVideoAnchor)
+                if (mvPos >= 0) {
+                    val start = maxOf(0, mvPos - 2600)
+                    val end = minOf(text.length, mvPos + 2000)
+                    var slice = text.substring(start, end)
+                    val eagerBefore = "=AL(B&&h?a.uri:void 0,"
+                    val eagerAfter = "=AL(B&&(h||w)?a.uri:void 0,"
+                    val returnAnchor = "return F.createElement(F.Fragment,null,b,h&&F.createElement(AJ,"
+                    if (slice.contains(eagerBefore) && slice.contains(returnAnchor)) {
+                        slice = slice
+                            .replace(eagerBefore, eagerAfter)
+                            .replace(
+                                returnAnchor,
+                                """w&&(K??x??C)&&(b=F.createElement("video",{src:K??x??C,poster:R,controls:!0,playsInline:!0,preload:"metadata",onClick:V=>{V.stopPropagation()},className:"w-full max-w-[320px] max-h-[260px] rounded-xl border border-gray-500/25 bg-black object-contain","data-testid":"user-message-video-preview"}));$returnAnchor"""
+                            )
+                        text = text.substring(0, start) + slice + text.substring(end)
+                        inlineVideoMatched = true
+                    }
+                }
+                // 2. Media link preview strip (UKb): play video inline with native controls instead of opening modal
+                val stripVideoAnchor = """"data-testid":"media-link-preview-video","""
+                val svPos = text.indexOf(stripVideoAnchor)
+                if (svPos >= 0) {
+                    val start = maxOf(0, svPos - 1400)
+                    val end = minOf(text.length, svPos + 450)
+                    var slice = text.substring(start, end)
+                    val clickTarget = """onClick:p=>{p.metaKey||p.ctrlKey?(p.preventDefault(),""" + "\n" + """h(a.url)):g(b)}"""
+                    val clickRep = """onClick:p=>{p.metaKey||p.ctrlKey?(p.preventDefault(),h(a.url)):(a.kind==="video"&&!l&&!n)||g(b)}"""
+                    val vidTarget = """F.createElement("video",{"data-testid":"media-link-preview-video",""" + "\n" + """src:k,muted:!0,preload:"none",onError:m,className:"block h-full w-full object-cover"}),F.createElement("span",{className:"absolute inset-0 m-auto flex size-8 items-center justify-center rounded-full bg-black/60 text-white"},F.createElement(dA,{name:"play_arrow",size:20,"aria-hidden":!0}))"""
+                    val vidRep = """F.createElement("video",{"data-testid":"media-link-preview-video",src:k,controls:!0,muted:!1,playsInline:!0,preload:"metadata",onClick:p=>{p.stopPropagation()},onError:m,className:"block h-full w-full bg-black object-contain"})"""
+                    if (slice.contains(vidTarget)) {
+                        slice = slice.replace(clickTarget, clickRep).replace(vidTarget, vidRep)
+                        text = text.substring(0, start) + slice + text.substring(end)
+                        inlineVideoMatched = true
+                    }
+                }
+                // 3. Artifact/chat media card (video-play-overlay): enable inline controls & allow direct video taps
+                val artVideoAnchor = """"data-testid":"video-play-overlay""""
+                val avPos = text.indexOf(artVideoAnchor)
+                if (avPos >= 0) {
+                    val start = maxOf(0, avPos - 700)
+                    val end = minOf(text.length, avPos + 200)
+                    var slice = text.substring(start, end)
+                    val spreadTarget = "...(f?C:"
+                    val spreadRep = "...(a!==\"video\"&&f?C:"
+                    val vidCtrlTarget = """F.createElement("video",{src:m,controls:!f,muted:!0,playsInline:!0,preload:"metadata",className:Mj("w-full h-auto object-contain rounded-lg",f?"pointer-events-none":""),onError:b})"""
+                    val vidCtrlRep = """F.createElement("video",{src:m,controls:a==="video"||!f,muted:!1,playsInline:!0,preload:"metadata",className:Mj("w-full h-auto object-contain rounded-lg",a!=="video"&&f?"pointer-events-none":""),onError:b})"""
+                    val overlayTarget = """a==="video"&&f&&F.createElement("div","""
+                    val overlayRep = """a==="video"&&!1&&f&&F.createElement("div","""
+                    if (slice.contains(vidCtrlTarget)) {
+                        slice = slice
+                            .replace(spreadTarget, spreadRep)
+                            .replace(vidCtrlTarget, vidCtrlRep)
+                            .replace(overlayTarget, overlayRep)
+                        text = text.substring(0, start) + slice + text.substring(end)
+                        inlineVideoMatched = true
+                    }
+                }
+            }
             val report = JetskiPatchReport(
                 splitMatched = splitMatched,
                 cloudHierarchyMatched = cloudHierarchyMatched,
@@ -520,13 +584,14 @@ class JetskiBundleLoader {
                 appVersionMatched = appVersionMatched,
                 newestFirstFixed = newestFirstFixed,
                 orchestratorMergedMatched = orchestratorMergedMatched,
-                uploadLimitMatched = uploadLimitMatched
+                uploadLimitMatched = uploadLimitMatched,
+                inlineVideoMatched = inlineVideoMatched
             )
             lastPatchReport = report
             runCatching {
                 android.util.Log.i(
                     "JetskiBundleLoader",
-                    "patchMainJsForMobile: split=$splitMatched cloud=$cloudHierarchyMatched browserAux=$browserAuxMatched menuMobile=$menuMobileMatched finalFocus=$modelFinalFocusMatched hideEffortFixed=$hideThinkingEffortFixed avatarSpacerFixed=$avatarSpacerFixed appVersion=$appVersionMatched newestFirstFixed=$newestFirstFixed chevron=$chevronMatched orchestrator=$orchestratorMergedMatched upload500MB=$uploadLimitMatched"
+                    "patchMainJsForMobile: split=$splitMatched cloud=$cloudHierarchyMatched browserAux=$browserAuxMatched menuMobile=$menuMobileMatched finalFocus=$modelFinalFocusMatched hideEffortFixed=$hideThinkingEffortFixed avatarSpacerFixed=$avatarSpacerFixed appVersion=$appVersionMatched newestFirstFixed=$newestFirstFixed chevron=$chevronMatched orchestrator=$orchestratorMergedMatched upload500MB=$uploadLimitMatched inlineVideo=$inlineVideoMatched"
                 )
                 val missing = report.missingCorePatches()
                 if (missing.isNotEmpty()) {
@@ -921,6 +986,10 @@ class JetskiBundleLoader {
                 min-width: 260px !important;
                 max-width: 280px !important;
                 flex-shrink: 0 !important;
+              }
+              html, body {
+                overscroll-behavior-y: none !important;
+                overscroll-behavior-x: none !important;
               }
               * {
                 -webkit-tap-highlight-color: transparent !important;
@@ -2626,20 +2695,53 @@ class JetskiBundleLoader {
                 append("      window.__agySuppressContextUntil = 0;\n")
                 append("      window.__agyHandleAndroidBack = function() {\n")
                 append("        try {\n")
-                append("          const openDialog = document.querySelector('[role=\"dialog\"]:not([aria-hidden=\"true\"]), [role=\"menu\"], [data-radix-popper-content-wrapper]');\n")
-                append("          if (openDialog) {\n")
-                append("            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));\n")
+                append("          const zoomOverlay = document.getElementById('agy-zoom-overlay');\n")
+                append("          if (zoomOverlay) {\n")
+                append("            window.__agyZoomClosedAt = Date.now();\n")
+                append("            zoomOverlay.remove();\n")
                 append("            return 'handled';\n")
                 append("          }\n")
-                append("          const auxOpen = document.querySelector('[data-aux-pane-open=\"true\"], [data-side-panel-open=\"true\"]');\n")
-                append("          if (auxOpen) {\n")
-                append("            const auxBtn = document.querySelector('button[aria-label=\"Toggle Side Panel\"]');\n")
+                append("          const mediaModalClose = document.querySelector('[data-testid=\"media-modal-close\"]');\n")
+                append("          if (mediaModalClose) {\n")
+                append("            mediaModalClose.click();\n")
+                append("            return 'handled';\n")
+                append("          }\n")
+                append("          const settingsSb = document.querySelector('.settings-modal-container .surface-opaque.bg-sidebar.z-50');\n")
+                append("          if (settingsSb) {\n")
+                append("            const settingsBd = document.querySelector('.settings-modal-container .bg-black\\\\/45.z-40');\n")
+                append("            (settingsBd || settingsSb.querySelector('button'))?.click();\n")
+                append("            return 'handled';\n")
+                append("          }\n")
+                append("          const openDialog = document.querySelector('[role=\"dialog\"]:not([aria-hidden=\"true\"]), [role=\"menu\"], [data-radix-popper-content-wrapper], [data-testid=\"modal-backdrop\"]');\n")
+                append("          if (openDialog) {\n")
+                append("            const explicitClose = document.querySelector('.settings-modal-container > button[aria-label=\"Close\"], [role=\"dialog\"] button[aria-label=\"Close\"], [role=\"dialog\"] button[aria-label*=\"Close\" i]');\n")
+                append("            if (explicitClose) explicitClose.click();\n")
+                append("            const escInit = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };\n")
+                append("            document.dispatchEvent(new KeyboardEvent('keydown', escInit));\n")
+                append("            window.dispatchEvent(new KeyboardEvent('keydown', escInit));\n")
+                append("            return 'handled';\n")
+                append("          }\n")
+                append("          const auxSplit = document.querySelector('[data-testid=\"aux-pane-split\"]');\n")
+                append("          const auxPane = auxSplit ? auxSplit.querySelector(':scope > div:last-child') : null;\n")
+                append("          const inTabOpen = auxPane ? auxPane.querySelector('[data-testid=\"in-tab-sidebar-overlay\"]:not(.hidden), [data-split-root=\"true\"] > div:last-child:not([style*=\"width: 0px\"])') : null;\n")
+                append("          if (inTabOpen) {\n")
+                append("            const inTabBtn = auxPane.querySelector('button[aria-label*=\"Sidebar\" i], button[aria-label*=\"Close\" i]');\n")
+                append("            if (inTabBtn) { inTabBtn.click(); return 'handled'; }\n")
+                append("          }\n")
+                append("          const auxRect = auxPane ? auxPane.getBoundingClientRect() : null;\n")
+                append("          const auxVisible = !!(document.querySelector('[data-aux-pane-open=\"true\"], [data-side-panel-open=\"true\"]') || (auxPane && auxRect && auxRect.width > 20 && getComputedStyle(auxPane).visibility !== 'hidden'));\n")
+                append("          if (auxVisible) {\n")
+                append("            const auxBtn = document.querySelector('button[aria-label=\"Toggle Side Panel\"], button[aria-label*=\"Side Panel\" i]') || (auxPane && auxPane.querySelector('button[aria-label*=\"Close\" i]'));\n")
                 append("            if (auxBtn) { auxBtn.click(); return 'handled'; }\n")
                 append("          }\n")
                 append("          const sb = document.querySelector('.agy-shell .flex-1 [data-testid=sidebar-split] > .flex:first-child');\n")
                 append("          if (sb && isSbOpen(sb)) {\n")
-                append("            const sbBtn = document.querySelector('[aria-label=\"Toggle Sidebar\"]');\n")
+                append("            const sbBtn = findLeftSidebarToggleBtn();\n")
                 append("            if (sbBtn) { sbBtn.click(); return 'handled'; }\n")
+                append("          }\n")
+                append("          if (location.pathname !== '/' && !location.pathname.startsWith('/c/') && location.pathname !== '/onboarding' && history.length > 1) {\n")
+                append("            history.back();\n")
+                append("            return 'handled';\n")
                 append("          }\n")
                 append("        } catch (_) {}\n")
                 append("        return 'none';\n")
@@ -3789,57 +3891,7 @@ class JetskiBundleLoader {
                 append("          e.preventDefault(); e.stopPropagation(); openZoomOverlay(media);\n")
                 append("        }\n")
                 append("      }, true);\n")
-                append("      // 2. Pull-to-Refresh Circle Indicator (Chat & Sidebar)\n")
-                append("      let ptrStartY = 0, ptrBox = null, ptrPulling = false, ptrReadyHaptic = false;\n")
-                append("      function getPtrRing() {\n")
-                append("        let el = document.getElementById('agy-ptr-ring');\n")
-                append("        if (!el && document.body) {\n")
-                append("          el = document.createElement('div');\n")
-                append("          el.id = 'agy-ptr-ring';\n")
-                append("          el.style.cssText = 'position:fixed;top:calc(var(--ag-status-bar-top,0px) + 8px);left:50%;transform:translate(-50%,-56px);z-index:2147483645;width:38px;height:38px;border-radius:999px;background:rgba(28,28,30,0.92);border:1px solid rgba(255,255,255,0.14);display:flex;align-items:center;justify-content:center;box-shadow:0 4px 14px rgba(0,0,0,0.45);pointer-events:none;opacity:0;transition:opacity 120ms ease;';\n")
-                append("          el.innerHTML = '<svg width=\"22\" height=\"22\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\" fill=\"none\" stroke=\"rgba(255,255,255,0.18)\" stroke-width=\"2.5\"/><circle id=\"agy-ptr-arc\" cx=\"12\" cy=\"12\" r=\"9\" fill=\"none\" stroke=\"#4285F4\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-dasharray=\"56.5\" stroke-dashoffset=\"56.5\" transform=\"rotate(-90 12 12)\"/></svg>';\n")
-                append("          document.body.appendChild(el);\n")
-                append("        }\n")
-                append("        return el;\n")
-                append("      }\n")
-                append("      document.addEventListener('touchstart', (e) => {\n")
-                append("        if (e.touches.length !== 1) return;\n")
-                append("        const box = e.target?.closest?.('[data-testid=\"autoscroll-viewport\"], [data-testid=\"conversation-view\"] .overflow-y-auto, [role=\"navigation\"] .overflow-y-auto');\n")
-                append("        if (box && box.scrollTop <= 2) { ptrBox = box; ptrStartY = e.touches[0].clientY; ptrPulling = true; ptrReadyHaptic = false; }\n")
-                append("        else { ptrPulling = false; ptrBox = null; }\n")
-                append("      }, { passive: true });\n")
-                append("      document.addEventListener('touchmove', (e) => {\n")
-                append("        if (!ptrPulling || !ptrBox || e.touches.length !== 1) return;\n")
-                append("        if (ptrBox.scrollTop > 2) { ptrPulling = false; const r = document.getElementById('agy-ptr-ring'); if (r) r.style.opacity = '0'; return; }\n")
-                append("        const dy = Math.max(0, e.touches[0].clientY - ptrStartY);\n")
-                append("        if (dy > 12) {\n")
-                append("          const pct = Math.min(1, (dy - 12) / 78);\n")
-                append("          const ring = getPtrRing();\n")
-                append("          const arc = document.getElementById('agy-ptr-arc');\n")
-                append("          if (ring && arc) {\n")
-                append("            ring.style.opacity = '1';\n")
-                append("            ring.style.transform = 'translate(-50%,' + (-32 + pct * 44) + 'px)';\n")
-                append("            arc.setAttribute('stroke-dashoffset', String(56.5 * (1 - pct)));\n")
-                append("          }\n")
-                append("          if (pct >= 1 && !ptrReadyHaptic) {\n")
-                append("            ptrReadyHaptic = true;\n")
-                append("            try { window.__ANTIGRAVITY_ANDROID_BRIDGE__?.triggerHaptic?.('tick'); } catch (err) {}\n")
-                append("          }\n")
-                append("        }\n")
-                append("      }, { passive: true });\n")
-                append("      document.addEventListener('touchend', (e) => {\n")
-                append("        if (!ptrPulling || !ptrBox) return;\n")
-                append("        const dy = ((e.changedTouches && e.changedTouches[0]?.clientY) || ptrStartY) - ptrStartY;\n")
-                append("        const wasTop = ptrBox.scrollTop <= 2;\n")
-                append("        ptrPulling = false; ptrBox = null;\n")
-                append("        const ring = document.getElementById('agy-ptr-ring');\n")
-                append("        if (ring) { ring.style.opacity = '0'; ring.style.transform = 'translate(-50%,-56px)'; }\n")
-                append("        if (wasTop && dy >= 90) {\n")
-                append("          try { window.__ANTIGRAVITY_ANDROID_BRIDGE__?.triggerHaptic?.('confirm'); } catch (err) {}\n")
-                append("          try { window.__agyForceRefreshStreams?.(); } catch (err) {}\n")
-                append("          try { window.dispatchEvent(new CustomEvent('antigravity:auth-changed')); } catch (err) {}\n")
-                append("        }\n")
-                append("      }, { passive: true });\n")
+                append("      // 2. Pull-to-refresh disabled so top spinner never overlaps the chat header\n")
                 append("      // 3. Code Block Syntax Theme (with rounded corners)\n")
                 append("      window.__agyApplyCodeTheme = function(theme) {\n")
                 append("        const id = 'agy-code-theme-style';\n")

@@ -1364,7 +1364,15 @@ fun JetskiWebViewHost(
         webView.evaluateJavascript("window.__agyHandleAndroidBack ? window.__agyHandleAndroidBack() : 'none'") { result ->
             val handled = result?.contains("handled") == true
             if (!handled) {
-                activity?.moveTaskToBack(true)
+                val bfList = runCatching { webView.copyBackForwardList() }.getOrNull()
+                val prevUrl = if (bfList != null && bfList.currentIndex > 0) {
+                    bfList.getItemAtIndex(bfList.currentIndex - 1)?.url.orEmpty()
+                } else ""
+                if (webView.canGoBack() && prevUrl.isNotBlank() && !prevUrl.startsWith("about:")) {
+                    webView.goBack()
+                } else {
+                    activity?.moveTaskToBack(true)
+                }
             }
         }
     }
