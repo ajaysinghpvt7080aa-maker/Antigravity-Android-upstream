@@ -151,7 +151,7 @@ fun TerminalScreen(
                     isHostConnected -> "Remote Workspace Host PTY"
                     else -> "Device Standalone (Sandboxed SPI)"
                 }
-            )
+            ),
             TerminalLine(
                 LineType.OUTPUT,
                 if (isCloudEngineConnected) {
