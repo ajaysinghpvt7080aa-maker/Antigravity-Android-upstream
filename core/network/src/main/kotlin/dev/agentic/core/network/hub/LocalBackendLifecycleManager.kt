@@ -106,6 +106,8 @@ class LocalBackendLifecycleManager(
 
     private var activeProcess: Process? = null
     private var healthMonitorJob: Job? = null
+    private var idleStopJob: Job? = null
+    private val activeWorkCount = java.util.concurrent.atomic.AtomicInteger(0)
     private var activePort: Int = DEFAULT_HTTP_PORT
     private var stdoutCaptureThread: Thread? = null
     private var stderrCaptureThread: Thread? = null
@@ -118,6 +120,44 @@ class LocalBackendLifecycleManager(
 
     fun clearAuthUrl() {
         _latestAuthUrl.value = null
+    }
+
+    /**
+     * Marks the start of active work (e.g., RPC request, command execution).
+     * Cancels any pending idle auto-stop so in-flight work is never interrupted,
+     * even if the app moves to the background.
+     */
+    fun beginActiveWork() {
+        activeWorkCount.incrementAndGet()
+        idleStopJob?.cancel()
+        idleStopJob = null
+    }
+
+    /**
+     * Marks the completion of active work.
+     * Schedules an idle auto-stop only when no active work remains.
+     */
+    fun endActiveWork(idleTimeoutMs: Long = 5 * 60 * 1000L) {
+        val remaining = activeWorkCount.decrementAndGet().coerceAtLeast(0)
+        if (remaining == 0) {
+            idleStopJob?.cancel()
+            idleStopJob = scope.launch {
+                delay(idleTimeoutMs)
+                if (activeWorkCount.get() == 0 && isRunning()) {
+                    Log.i(TAG, "Idle timeout reached with no active work; stopping local backend")
+                    stopBackend()
+                }
+            }
+        }
+    }
+
+    /**
+     * Ensures the local backend is running on-demand.
+     */
+    suspend fun ensureRunning(targetPort: Int = DEFAULT_HTTP_PORT): Result<DesktopHubConfig> {
+        idleStopJob?.cancel()
+        idleStopJob = null
+        return startBackend(targetPort)
     }
 
     /**
@@ -472,7 +512,12 @@ class LocalBackendLifecycleManager(
         if (proc != null) {
             try {
                 proc.destroy()
-                Thread.sleep(200)
+                dev.agentic.core.network.diagnostics.PerformanceDiagnosticsTracker.measure(
+                    category = "BackendLifecycle",
+                    name = "Thread.sleep(200) on stopProcessInternal"
+                ) {
+                    Thread.sleep(200)
+                }
                 if (proc.isAlive) {
                     proc.destroyForcibly()
                 }

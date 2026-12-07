@@ -493,6 +493,19 @@ class JetskiBundleLoader {
                     fldPos = text.indexOf(folderAnchor, start + slice.length)
                 }
                 // 4. Clip/dictation byte accumulator (20MB)
+                // 5. Total media size exceeds 20MB limit
+                val mediaLimitAnchor = "Total media size exceeds 20MB limit"
+                var mPos = text.indexOf(mediaLimitAnchor)
+                while (mPos >= 0) {
+                    val start = maxOf(0, mPos - 500)
+                    val end = minOf(text.length, mPos + mediaLimitAnchor.length + 100)
+                    var slice = text.substring(start, end)
+                    slice = slice
+                        .replace("20971520", "524288000")
+                        .replace("20MB limit", "500MB limit")
+                    text = text.substring(0, start) + slice + text.substring(end)
+                    mPos = text.indexOf(mediaLimitAnchor, start + slice.length)
+                }
                 text = text
                     .replace("d+a.bytes>20971520", "d+a.bytes>524288000")
                     .replace("this.bytes+a>20971520", "this.bytes+a>524288000")
@@ -3184,7 +3197,7 @@ class JetskiBundleLoader {
                 append("            drawerDragDir = -1;\n")
                 append("            cancelPendingTouchHold(e.target);\n")
                 append("            window.__agySuppressContextUntil = Date.now() + 1100;\n")
-                append("          } else if (!isTouchTrackingSidebar && dxRight > 10 && dy < dxRight * 1.15) {\n")
+                append("          } else if (false && !isTouchTrackingSidebar && dxRight > 10 && dy < dxRight * 1.15) {\n")
                 append("            isDraggingDrawer = true;\n")
                 append("            window.__agyDraggingDrawer = true;\n")
                 append("            drawerDragDir = 1;\n")

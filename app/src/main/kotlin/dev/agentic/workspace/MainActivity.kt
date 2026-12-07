@@ -76,7 +76,20 @@ class MainActivity : ComponentActivity() {
     private var lastSyncedSessionKey: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val onCreateStartNs = System.nanoTime()
         super.onCreate(savedInstanceState)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+            window.addOnFrameMetricsAvailableListener(
+                { _, frameMetrics, _ ->
+                    val totalDurationNs = frameMetrics.getMetric(android.view.FrameMetrics.TOTAL_DURATION)
+                    if (totalDurationNs > 0L) {
+                        dev.agentic.core.network.diagnostics.PerformanceDiagnosticsTracker
+                            .recordFrameDurationMs(totalDurationNs / 1_000_000L)
+                    }
+                },
+                android.os.Handler(android.os.Looper.getMainLooper())
+            )
+        }
         activeActivityRef = java.lang.ref.WeakReference(this)
         dev.agentic.core.designsystem.HapticEngine.init(applicationContext)
         enableEdgeToEdge()
@@ -229,15 +242,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         if (rpcHandler.backendMode == BackendMode.STANDALONE_IN_APP_BACKEND && provisioned) {
-                            Log.i(TAG, "Mode B active: auto-starting standalone on-device backend...")
-                            val result = lifecycleManager.startBackend()
-                            if (result.isSuccess) {
-                                Log.i(TAG, "Backend started successfully; triggering immediate first-boot data sync")
-                                triggerInitialSessionSync(syncManager)
-                            } else if (result.isFailure) {
-                                val err = result.exceptionOrNull()
-                                Log.w(TAG, "Backend start failed (${err?.message}); keeping standalone backend mode")
-                            }
+                            Log.i(TAG, "Mode B active: Local Engine is in On-Demand Standby (will start when needed)")
                         }
                     }
                 }
@@ -364,6 +369,12 @@ class MainActivity : ComponentActivity() {
 
         // Handle initial intent if launched via deep link
         handleDeepLink(intent)
+        val onCreateMs = (System.nanoTime() - onCreateStartNs) / 1_000_000L
+        dev.agentic.core.network.diagnostics.PerformanceDiagnosticsTracker.recordTiming(
+            category = "Startup",
+            name = "MainActivity.onCreate",
+            durationMs = onCreateMs
+        )
     }
 
     override fun onNewIntent(intent: Intent) {

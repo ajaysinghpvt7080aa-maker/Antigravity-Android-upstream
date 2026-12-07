@@ -120,17 +120,22 @@ class JetskiWebViewRequestInterceptor(
         // 2. Route Connect-RPC / gRPC-Web requests to LanguageServerGrpcWebHandler
         if (path.startsWith(LanguageServerGrpcWebHandler.SERVICE_PREFIX)) {
             val resolvedBody = resolveRequestBody(headers, rawBody)
-            val rpcResponse = runBlocking {
-                rpcHandler.handleRequest(
-                    GrpcWebHttpRequest(
-                        path = path,
-                        method = upperMethod,
-                        headers = headers,
-                        body = resolvedBody
-                    )
-                )
-            }
             val methodName = path.removePrefix(LanguageServerGrpcWebHandler.SERVICE_PREFIX)
+            val rpcResponse = dev.agentic.core.network.diagnostics.PerformanceDiagnosticsTracker.measure(
+                category = "WebViewRPC",
+                name = "runBlocking($methodName)"
+            ) {
+                runBlocking {
+                    rpcHandler.handleRequest(
+                        GrpcWebHttpRequest(
+                            path = path,
+                            method = upperMethod,
+                            headers = headers,
+                            body = resolvedBody
+                        )
+                    )
+                }
+            }
             _diagnostics.update { current ->
                 current.copy(
                     handledRpcCount = current.handledRpcCount + 1,

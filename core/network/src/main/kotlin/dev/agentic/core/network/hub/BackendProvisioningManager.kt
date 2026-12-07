@@ -1135,7 +1135,14 @@ except Exception as e:
             val ticker = Thread {
                 var ticks = 0
                 while (tickerRunning.get() && proc.isAlive) {
-                    try { Thread.sleep(1600) } catch (_: InterruptedException) { break }
+                    try {
+                        dev.agentic.core.network.diagnostics.PerformanceDiagnosticsTracker.measure(
+                            category = "Provisioning",
+                            name = "Thread.sleep(1600) polling"
+                        ) {
+                            Thread.sleep(1600)
+                        }
+                    } catch (_: InterruptedException) { break }
                     if (!tickerRunning.get()) break
                     ticks++
                     if (currentPct < 43) {

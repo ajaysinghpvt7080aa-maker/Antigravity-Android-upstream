@@ -758,7 +758,14 @@ fun AppNavigationScaffold(
                         modifier = Modifier.fillMaxSize(),
                         color = MaterialTheme.colorScheme.background
                     ) {
-                        SettingsScreen(
+                        var showPerfDiagnostics by remember { mutableStateOf(false) }
+                        if (showPerfDiagnostics) {
+                            PerformanceDiagnosticsScreen(
+                                onBack = { showPerfDiagnostics = false }
+                            )
+                        } else {
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                SettingsScreen(
                             onClose = { showHostSettingsDialog = false },
                             codeSyntaxTheme = codeSyntaxTheme,
                             onCodeSyntaxThemeChange = { theme ->
@@ -1024,6 +1031,16 @@ fun AppNavigationScaffold(
                                 }
                             } else null
                         )
+                                OutlinedButton(
+                                    onClick = { showPerfDiagnostics = true },
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(16.dp)
+                                ) {
+                                    Text("Perf Diagnostics")
+                                }
+                            }
+                        }
                     }
                 }
             }
