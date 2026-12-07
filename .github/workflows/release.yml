@@ -2,6 +2,11 @@ name: Release APK
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub release tag (defaults to branch/tag ref)'
+        required: false
+        default: ''
 
 jobs:
   build:
@@ -37,37 +42,84 @@ jobs:
       - name: Grant Execute Permission for Gradlew
         run: chmod +x gradlew
 
-      - name: Assemble Debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
-
-      - name: Rename APK Asset
+      - name: Configure Release Signing
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
+          KEYSTORE_PATH="${{ github.workspace }}/release.jks"
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            STORE_PASS="$RELEASE_STORE_PASSWORD"
+            ALIAS="${RELEASE_KEY_ALIAS:-antigravity}"
+            KEY_PASS="${RELEASE_KEY_PASSWORD:-$STORE_PASS}"
+          else
+            STORE_PASS="antigravity-ci-release"
+            ALIAS="antigravity"
+            KEY_PASS="$STORE_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias "$ALIAS" \
+              -storepass "$STORE_PASS" \
+              -keypass "$KEY_PASS" \
+              -dname "CN=Antigravity Android, OU=Mobile, O=Community, L=Local, S=NA, C=US"
+          fi
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$KEYSTORE_PATH" "$STORE_PASS" "$ALIAS" "$KEY_PASS" \
+            > "${{ github.workspace }}/keystore.properties"
+
+      - name: Assemble Signed Release APK
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Clean Up Signing Credentials
+        if: always()
+        run: rm -f "${{ github.workspace }}/release.jks" "${{ github.workspace }}/keystore.properties"
+
+      - name: Package Release APK & Compute Checksum
+        id: pkg
+        run: |
+          TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
+          SAFE_TAG="${TAG//\//-}"
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/antigravity-android-${{ github.ref_name }}.apk
+          APK_OUT="dist/antigravity-${SAFE_TAG}-release.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_OUT"
+          SHA256="$(sha256sum "$APK_OUT" | awk '{print $1}')"
+          SIZE_BYTES="$(stat -c%s "$APK_OUT")"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "apk=$APK_OUT" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE_BYTES" >> "$GITHUB_OUTPUT"
+          echo "Built $APK_OUT ($SIZE_BYTES bytes, SHA-256: $SHA256)"
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-release-apk
+          path: ${{ steps.pkg.outputs.apk }}
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "Antigravity for Android ${{ github.ref_name }}"
-          tag_name: ${{ github.ref_name }}
+          name: "Antigravity for Android ${{ steps.pkg.outputs.tag }}"
+          tag_name: ${{ steps.pkg.outputs.tag }}
           draft: false
-          prerelease: true
-          files: dist/antigravity-android-${{ github.ref_name }}.apk
+          prerelease: ${{ !startsWith(steps.pkg.outputs.tag, 'v') }}
+          files: ${{ steps.pkg.outputs.apk }}
           body: |
-            ## Antigravity for Android (${{ github.ref_name }} Preview)
+            ## Antigravity for Android (${{ steps.pkg.outputs.tag }})
+
+            - **Artifact:** `${{ steps.pkg.outputs.apk }}`
+            - **Size:** `${{ steps.pkg.outputs.size }}` bytes
+            - **SHA-256:** `${{ steps.pkg.outputs.sha256 }}`
 
             ### Highlights & Fixes
-            - Official Antigravity adaptive launcher icon with safe-zone alignment.
-            - Full-width mobile navigation drawer with live finger tracking and snap physics.
-            - Clean single-conversation mobile rendering (no desktop split views).
-            - Customizations plugin authentication with Chrome Custom Tabs integration.
-            - 2-second stationary long-press threshold for dragging projects and conversations.
-            - Google Sans typography across native splash and loading screens.
+            - Faster cold start (removed full `/tmp/gemini_app` tree walk, skipped blocking DNS lookups on warm boot, parallel WebView warmup, and persistent binary verification cache).
+            - Increased attachment upload limit from 20 MB to 500 MB with zero-copy storage path mapping and streaming proxy support.
+            - Removed top pull-to-refresh spinner ring, improved Android back button handling across modals/panels/routes, and enabled direct inline video playback in chats.
+            - Simplified mobile top bar with staggered hamburger menu and circular profile avatar.
 
-            ### Download & Installation
-            Download the attached `antigravity-android-${{ github.ref_name }}.apk` and install directly on your device:
-            ```bash
-            adb install -r antigravity-android-${{ github.ref_name }}.apk
-            ```
-
-            > **Notice**: This is an independent, community-maintained preview compatibility layer not affiliated with or endorsed by Google LLC.
+            > **Install Note:** Signed release APK. If upgrading from a debug build or a different signing key, uninstall the previous APK before installing.
