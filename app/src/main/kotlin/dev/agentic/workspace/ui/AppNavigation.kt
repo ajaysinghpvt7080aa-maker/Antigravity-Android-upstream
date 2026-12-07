@@ -864,6 +864,7 @@ fun AppNavigationScaffold(
                                 }
                             },
                             onBackendModeChange = { mode ->
+                                hostPrefs.edit().putString("saved_backend_mode", mode.name).apply()
                                 rpcHandler?.setBackendMode(mode)
                                 when (mode) {
                                     BackendMode.STANDALONE_IN_APP_BACKEND -> {
@@ -1250,6 +1251,7 @@ fun AppNavigationScaffold(
                         }
                     },
                     onBackendModeChange = { mode ->
+                        hostPrefs.edit().putString("saved_backend_mode", mode.name).apply()
                         rpcHandler?.setBackendMode(mode)
                         if (mode == BackendMode.STANDALONE_IN_APP_BACKEND && backendLifecycleManager?.isRunning() != true) {
                             coroutineScope.launch {

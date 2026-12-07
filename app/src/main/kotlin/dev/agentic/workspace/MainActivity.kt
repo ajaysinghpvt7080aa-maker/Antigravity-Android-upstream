@@ -128,9 +128,16 @@ class MainActivity : ComponentActivity() {
                     hubConnectionManager = hubConnectionManager
                 )
 
+                val hostPrefs = applicationContext.getSharedPreferences("agy_host_prefs", MODE_PRIVATE)
+                val savedMode = hostPrefs.getString("saved_backend_mode", null)
+                    ?.let { name -> BackendMode.entries.firstOrNull { it.name == name } }
                 val useDebugFallback = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
                     intent?.getBooleanExtra("debug_fallback", false) == true
-                val initialMode = if (useDebugFallback) BackendMode.LOCAL_GEMINI_FALLBACK else BackendMode.STANDALONE_IN_APP_BACKEND
+                val initialMode = when {
+                    useDebugFallback -> BackendMode.LOCAL_GEMINI_FALLBACK
+                    savedMode != null -> savedMode
+                    else -> BackendMode.STANDALONE_IN_APP_BACKEND
+                }
 
                 val rpcHandler = LanguageServerGrpcWebHandler(
                     modelProvider = modelProvider,
@@ -243,6 +250,18 @@ class MainActivity : ComponentActivity() {
                         }
                         if (rpcHandler.backendMode == BackendMode.STANDALONE_IN_APP_BACKEND && provisioned) {
                             Log.i(TAG, "Mode B active: Local Engine is in On-Demand Standby (will start when needed)")
+                        } else if (rpcHandler.backendMode == BackendMode.CLOUD_ENGINE) {
+                            val prefs = applicationContext.getSharedPreferences("agy_host_prefs", MODE_PRIVATE)
+                            val savedUrl = prefs.getString("cloud_engine_url", "")?.trim().orEmpty()
+                            val savedToken = prefs.getString("cloud_engine_token", "")?.trim().orEmpty()
+                            if (savedUrl.isNotEmpty() && savedToken.isNotEmpty()) {
+                                Log.i(TAG, "Auto-connecting to saved Cloud Engine...")
+                                runCatching {
+                                    dev.agentic.core.network.hub.DesktopHubConfig.fromCloudUrl(savedUrl, savedToken)
+                                }.onSuccess { cfg ->
+                                    hubConnectionManager.connect(cfg)
+                                }
+                            }
                         }
                     }
                 }
