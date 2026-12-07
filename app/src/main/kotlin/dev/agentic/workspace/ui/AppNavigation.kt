@@ -758,7 +758,7 @@ fun AppNavigationScaffold(
                         modifier = Modifier.fillMaxSize(),
                         color = MaterialTheme.colorScheme.background
                     ) {
-                        var showPerfDiagnostics by remember { mutableStateOf(false) }
+                        var showPerfDiagnostics by androidx.compose.runtime.remember { mutableStateOf(false) }
                         if (showPerfDiagnostics) {
                             PerformanceDiagnosticsScreen(
                                 onBack = { showPerfDiagnostics = false }
