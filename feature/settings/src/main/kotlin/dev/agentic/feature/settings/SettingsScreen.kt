@@ -148,6 +148,8 @@ fun SettingsScreen(
     initialHubHost: String = "10.0.2.2",
     initialHubPort: String = "57734",
     initialHubUseTls: Boolean = false,
+    initialCloudUrl: String = "",
+    initialCloudToken: String = "",
     forwardedPorts: List<Int> = listOf(3000, 5173, 8080, 8000, 4200),
     onAddForwardedPort: ((Int) -> Unit)? = null,
     onRemoveForwardedPort: ((Int) -> Unit)? = null,
@@ -185,6 +187,11 @@ fun SettingsScreen(
     var hubUseTls by remember(initialHubUseTls) { mutableStateOf(initialHubUseTls) }
     var hubPinnedCert by remember { mutableStateOf("") }
     var showHubCsrf by remember { mutableStateOf(false) }
+
+    var cloudUrl by remember(initialCloudUrl) { mutableStateOf(initialCloudUrl) }
+    var cloudToken by remember(initialCloudToken) { mutableStateOf(initialCloudToken) }
+    var showCloudToken by remember { mutableStateOf(false) }
+    var cloudUrlError by remember { mutableStateOf<String?>(null) }
 
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -676,6 +683,7 @@ fun SettingsScreen(
 
                         val modes = listOf(
                             Triple(BackendMode.STANDALONE_IN_APP_BACKEND, "On-Device Standalone", "Runs directly on Android"),
+                            Triple(BackendMode.CLOUD_ENGINE, "Cloud Engine (Zero Phone Lag)", "Offload AI, terminal & builds to Cloud VM / Codespace"),
                             Triple(BackendMode.ORIGINAL_DESKTOP_HUB, "Desktop Hub", "Relay to desktop over Wi-Fi/LAN or Tailscale"),
                             Triple(BackendMode.LOCAL_GEMINI_FALLBACK, "Gemini API (BYOK)", "Direct Gemini API key fallback")
                         )
@@ -712,6 +720,113 @@ fun SettingsScreen(
                                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = googleSans),
                                         color = AgMutedText
                                     )
+                                }
+                            }
+                        }
+
+                        if (backendMode == BackendMode.CLOUD_ENGINE) {
+                            HorizontalDivider(color = AgCardBorder, thickness = 1.dp)
+                            when (hubConnectionState) {
+                                is HubConnectionState.Connected -> {
+                                    Text(
+                                        text = "Cloud Engine connected: ${hubConnectionState.config.baseUrl}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                        color = AgSuccess
+                                    )
+                                }
+                                is HubConnectionState.Connecting -> {
+                                    Text(
+                                        text = "Connecting to Cloud Engine ${hubConnectionState.config.baseUrl}...",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                        color = AgAccentBlue
+                                    )
+                                }
+                                is HubConnectionState.Error -> {
+                                    Text(
+                                        text = hubConnectionState.message,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                        color = AgError
+                                    )
+                                }
+                                is HubConnectionState.Disconnected -> {
+                                    Text(
+                                        text = "Run tools/cloud-engine/cloud_engine_server.py on your Codespace or Cloud VM, then paste the URL below.",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                        color = AgMutedText
+                                    )
+                                }
+                            }
+                            cloudUrlError?.let { err ->
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = googleSans),
+                                    color = AgError
+                                )
+                            }
+                            OutlinedTextField(
+                                value = cloudUrl,
+                                onValueChange = {
+                                    cloudUrl = it
+                                    cloudUrlError = null
+                                },
+                                label = { Text("Cloud Engine URL") },
+                                placeholder = { Text("https://...-57734.app.github.dev") },
+                                colors = textFieldColors,
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                value = cloudToken,
+                                onValueChange = { cloudToken = it },
+                                label = { Text("Cloud Auth Token") },
+                                colors = textFieldColors,
+                                visualTransformation = if (showCloudToken) VisualTransformation.None else PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                trailingIcon = {
+                                    IconButton(onClick = { showCloudToken = !showCloudToken }) {
+                                        Icon(
+                                            imageVector = if (showCloudToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                            contentDescription = "Toggle token visibility",
+                                            tint = AgMutedText
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        runCatching {
+                                            DesktopHubConfig.fromCloudUrl(cloudUrl, cloudToken.trim())
+                                        }.onSuccess { cfg ->
+                                            cloudUrlError = null
+                                            onConnectDesktopHub?.invoke(cfg)
+                                        }.onFailure { err ->
+                                            cloudUrlError = err.message ?: "Invalid Cloud URL"
+                                        }
+                                    },
+                                    enabled = cloudUrl.isNotBlank() && cloudToken.isNotBlank() && hubConnectionState !is HubConnectionState.Connecting,
+                                    colors = ButtonDefaults.buttonColors(containerColor = AgAccentBlue, contentColor = Color.White),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        if (hubConnectionState is HubConnectionState.Connecting) "Connecting..." else "Connect Cloud Engine",
+                                        fontFamily = googleSans
+                                    )
+                                }
+                                if (hubConnectionState is HubConnectionState.Connected) {
+                                    OutlinedButton(
+                                        onClick = { onDisconnectDesktopHub?.invoke() },
+                                        border = BorderStroke(1.dp, AgCardBorder),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("Disconnect", fontFamily = googleSans, color = AgForeground)
+                                    }
                                 }
                             }
                         }

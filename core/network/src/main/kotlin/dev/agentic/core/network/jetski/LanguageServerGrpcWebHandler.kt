@@ -602,8 +602,11 @@ class LanguageServerGrpcWebHandler(
             }
         }
 
-        // Phase P3/P3.7: Route to genuine original Antigravity Hub when in ORIGINAL_DESKTOP_HUB or STANDALONE_IN_APP_BACKEND mode
-        if (backendMode == BackendMode.ORIGINAL_DESKTOP_HUB || backendMode == BackendMode.STANDALONE_IN_APP_BACKEND) {
+        // Phase P3/P3.7: Route to genuine original Antigravity Hub when in ORIGINAL_DESKTOP_HUB, CLOUD_ENGINE, or STANDALONE_IN_APP_BACKEND mode
+        if (backendMode == BackendMode.ORIGINAL_DESKTOP_HUB ||
+            backendMode == BackendMode.CLOUD_ENGINE ||
+            backendMode == BackendMode.STANDALONE_IN_APP_BACKEND
+        ) {
             val proxy = hubProxyHandler ?: return errorResponse(
                 GrpcStatus.UNAVAILABLE,
                 "Hub proxy is not configured for ${backendMode.displayName}. Ensure backend is connected or explicitly switch to Gemini Fallback mode."

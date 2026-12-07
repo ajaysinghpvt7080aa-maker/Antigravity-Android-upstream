@@ -212,6 +212,49 @@ class RemoteHubConnectionManager(
     }
 
     /**
+     * Executes a shell command on a connected Cloud Engine server (`/cloud/exec`).
+     */
+    suspend fun executeCloudShell(command: String): Result<String> = withContext(Dispatchers.IO) {
+        val config = activeConfig ?: return@withContext Result.failure(IllegalStateException("Cloud Engine not connected"))
+        val client = activeHttpClient ?: return@withContext Result.failure(IllegalStateException("Client not initialized"))
+
+        try {
+            val payload = kotlinx.serialization.json.buildJsonObject {
+                put("command", kotlinx.serialization.json.JsonPrimitive(command))
+            }.toString()
+            val req = Request.Builder()
+                .url("${config.baseUrl}/cloud/exec")
+                .post(payload.toRequestBody(MEDIA_TYPE_JSON))
+                .header(HEADER_CSRF_TOKEN, config.csrfToken)
+                .header("User-Agent", "antigravity-android/cloud-engine")
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string() ?: ""
+                if (!resp.isSuccessful) {
+                    Result.failure(IOException("Cloud exec failed HTTP ${resp.code}: $body"))
+                } else {
+                    val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+                    val stdout = obj?.get("stdout")?.jsonPrimitive?.contentOrNull ?: ""
+                    val stderr = obj?.get("stderr")?.jsonPrimitive?.contentOrNull ?: ""
+                    val exitCode = obj?.get("exitCode")?.jsonPrimitive?.intOrNull ?: 0
+                    val combined = buildString {
+                        if (stdout.isNotEmpty()) append(stdout.trimEnd())
+                        if (stderr.isNotEmpty()) {
+                            if (isNotEmpty()) append('\n')
+                            append(stderr.trimEnd())
+                        }
+                        if (isEmpty()) append("(exit code $exitCode)")
+                    }
+                    Result.success(combined)
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Establishes a verified, authenticated connection to the desktop Hub specified in [config].
      * Executes a safe verification RPC ([RPC_GET_USER_STATUS]) to validate both network reachability
      * and CSRF token authenticity.

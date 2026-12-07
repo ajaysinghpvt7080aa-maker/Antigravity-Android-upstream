@@ -69,6 +69,7 @@ class JetskiWebViewRequestInterceptor(
 
     fun requiresConnectedHub(): Boolean =
         rpcHandler.backendMode == dev.agentic.core.network.hub.BackendMode.ORIGINAL_DESKTOP_HUB ||
+            rpcHandler.backendMode == dev.agentic.core.network.hub.BackendMode.CLOUD_ENGINE ||
             rpcHandler.backendMode == dev.agentic.core.network.hub.BackendMode.STANDALONE_IN_APP_BACKEND
 
     fun isHubConnected(): Boolean =

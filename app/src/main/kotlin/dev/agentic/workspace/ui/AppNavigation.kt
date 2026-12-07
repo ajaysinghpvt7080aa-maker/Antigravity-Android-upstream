@@ -880,7 +880,9 @@ fun AppNavigationScaffold(
                                     BackendMode.LOCAL_GEMINI_FALLBACK -> {
                                         bundleReloadSignal++
                                     }
-                                    BackendMode.ORIGINAL_DESKTOP_HUB -> {
+                                    BackendMode.ORIGINAL_DESKTOP_HUB,
+                                    BackendMode.CLOUD_ENGINE -> {
+                                        backendLifecycleManager?.stopBackend()
                                         if (hubConnectionState is HubConnectionState.Connected) {
                                             coroutineScope.launch { syncManager?.syncAll() }
                                             bundleReloadSignal++
@@ -928,6 +930,8 @@ fun AppNavigationScaffold(
                             initialHubHost = hostPrefs.getString("desktop_hub_host", "10.0.2.2") ?: "10.0.2.2",
                             initialHubPort = hostPrefs.getInt("desktop_hub_port", 57734).toString(),
                             initialHubUseTls = hostPrefs.getBoolean("desktop_hub_tls", false),
+                            initialCloudUrl = hostPrefs.getString("cloud_engine_url", "") ?: "",
+                            initialCloudToken = hostPrefs.getString("cloud_engine_token", "") ?: "",
                             forwardedPorts = forwardedPorts,
                             onAddForwardedPort = { port ->
                                 if (port !in forwardedPorts) persistPorts(forwardedPorts + port)
@@ -985,6 +989,12 @@ fun AppNavigationScaffold(
                                     .putInt("desktop_hub_port", config.port)
                                     .putBoolean("desktop_hub_tls", config.useTls)
                                     .apply()
+                                if (rpcHandler?.backendMode == BackendMode.CLOUD_ENGINE) {
+                                    hostPrefs.edit()
+                                        .putString("cloud_engine_url", config.baseUrl)
+                                        .putString("cloud_engine_token", config.csrfToken)
+                                        .apply()
+                                }
                                 coroutineScope.launch {
                                     val res = hubConnectionManager?.connect(config)
                                     if (res?.isSuccess == true) {
@@ -1205,7 +1215,15 @@ fun AppNavigationScaffold(
                 AgentManagerScreen()
             }
             composable(Screen.Terminal.route) {
-                TerminalScreen(isHostConnected = hostState.activeMode == FrontendUiMode.REMOTE_HOST)
+                TerminalScreen(
+                    isHostConnected = hostState.activeMode == FrontendUiMode.REMOTE_HOST,
+                    isCloudEngineConnected = rpcHandler?.backendMode == BackendMode.CLOUD_ENGINE &&
+                        hubConnectionState is HubConnectionState.Connected,
+                    onExecuteRemoteCommand = { cmd ->
+                        hubConnectionManager?.executeCloudShell(cmd)
+                            ?: Result.failure(IllegalStateException("Cloud Engine not connected"))
+                    }
+                )
             }
             composable(Screen.Browser.route) {
                 BrowserScreen()
@@ -1237,6 +1255,8 @@ fun AppNavigationScaffold(
                             coroutineScope.launch {
                                 backendLifecycleManager?.startBackend()
                             }
+                        } else if (mode == BackendMode.CLOUD_ENGINE || mode == BackendMode.ORIGINAL_DESKTOP_HUB) {
+                            backendLifecycleManager?.stopBackend()
                         }
                     },
                     onStartLocalBackend = {
@@ -1279,6 +1299,8 @@ fun AppNavigationScaffold(
                             initialHubHost = hostPrefs.getString("desktop_hub_host", "10.0.2.2") ?: "10.0.2.2",
                             initialHubPort = hostPrefs.getInt("desktop_hub_port", 57734).toString(),
                             initialHubUseTls = hostPrefs.getBoolean("desktop_hub_tls", false),
+                            initialCloudUrl = hostPrefs.getString("cloud_engine_url", "") ?: "",
+                            initialCloudToken = hostPrefs.getString("cloud_engine_token", "") ?: "",
                     onConnectDesktopHub = { config ->
                         hostPrefs.edit()
                             .putString("desktop_hub_host", config.host)

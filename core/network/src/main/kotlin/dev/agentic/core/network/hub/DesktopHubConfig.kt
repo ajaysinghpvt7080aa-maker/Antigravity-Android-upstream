@@ -26,6 +26,36 @@ data class DesktopHubConfig(
         const val DEFAULT_HTTPS_PORT = 57733
         const val DEFAULT_HTTP_PORT = 57734
         const val REDACTED = "[REDACTED]"
+
+        /**
+         * Parses a full Cloud Engine URL (e.g. `https://my-codespace-57734.app.github.dev` or
+         * `http://192.168.1.10:57734`) into a [DesktopHubConfig].
+         */
+        fun fromCloudUrl(
+            rawUrl: String,
+            csrfToken: String,
+            pinnedCertSha256: String? = null
+        ): DesktopHubConfig {
+            val trimmed = rawUrl.trim().trimEnd('/')
+            require(trimmed.isNotBlank()) { "Cloud Engine URL must not be blank" }
+            val normalized = if ("://" in trimmed) trimmed else "https://$trimmed"
+            val uri = java.net.URI(normalized)
+            val scheme = (uri.scheme ?: "https").lowercase()
+            val useTls = scheme == "https"
+            val host = uri.host ?: throw IllegalArgumentException("Invalid Cloud Engine URL: $rawUrl")
+            val port = when {
+                uri.port in 1..65535 -> uri.port
+                useTls -> 443
+                else -> 80
+            }
+            return DesktopHubConfig(
+                host = host,
+                port = port,
+                csrfToken = csrfToken,
+                useTls = useTls,
+                pinnedCertSha256 = pinnedCertSha256
+            )
+        }
     }
 
     init {
@@ -35,7 +65,11 @@ data class DesktopHubConfig(
     }
 
     val baseUrl: String
-        get() = "${if (useTls) "https" else "http"}://$host:$port"
+        get() {
+            val scheme = if (useTls) "https" else "http"
+            val omitPort = (useTls && port == 443) || (!useTls && port == 80)
+            return if (omitPort) "$scheme://$host" else "$scheme://$host:$port"
+        }
 
     override fun toString(): String {
         return "DesktopHubConfig(host='$host', port=$port, csrfToken=$REDACTED, useTls=$useTls, pinnedCertSha256=${pinnedCertSha256 ?: "none"})"

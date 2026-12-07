@@ -21,6 +21,10 @@ enum class BackendMode(val displayName: String, val description: String) {
         displayName = "Original Antigravity Desktop Hub (Mode A)",
         description = "Relays to a running desktop Antigravity Language Server Hub over Wi-Fi/LAN with authentic Google authentication."
     ),
+    CLOUD_ENGINE(
+        displayName = "Cloud Engine (Zero Phone Lag)",
+        description = "Offloads AI runtime, terminal, builds, and heavy tools to a remote Cloud VM, Codespace, or Colab server."
+    ),
     LOCAL_GEMINI_FALLBACK(
         displayName = "Local Gemini Agent Engine (Fallback)",
         description = "In-process Android agent engine using an independent BYOK Gemini API key and sandboxed local tools."

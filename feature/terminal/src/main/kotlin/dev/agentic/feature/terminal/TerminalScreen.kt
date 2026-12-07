@@ -43,6 +43,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -123,8 +125,11 @@ fun applyVirtualTerminalKey(
 
 @Composable
 fun TerminalScreen(
-    isHostConnected: Boolean = false
+    isHostConnected: Boolean = false,
+    isCloudEngineConnected: Boolean = false,
+    onExecuteRemoteCommand: (suspend (String) -> Result<String>)? = null
 ) {
+    val scope = rememberCoroutineScope()
     var commandInput by remember { mutableStateOf("") }
     var ctrlSticky by remember { mutableStateOf(false) }
     var altSticky by remember { mutableStateOf(false) }
@@ -139,8 +144,22 @@ fun TerminalScreen(
         mutableStateListOf(
             TerminalLine(LineType.INFO, "Agentic Mobile Terminal v1.3.0"),
             TerminalLine(LineType.INFO, "Target: Android Sandboxed Environment"),
-            TerminalLine(LineType.INFO, "Mode: " + if (isHostConnected) "Remote Workspace Host PTY" else "Device Standalone (Sandboxed SPI)"),
-            TerminalLine(LineType.OUTPUT, "Ready. Type 'help', 'status', 'ls', or 'git' for supported commands.")
+            TerminalLine(
+                LineType.INFO,
+                "Mode: " + when {
+                    isCloudEngineConnected -> "Cloud Engine (Remote vCPU / RAM / GPU)"
+                    isHostConnected -> "Remote Workspace Host PTY"
+                    else -> "Device Standalone (Sandboxed SPI)"
+                }
+            )
+            TerminalLine(
+                LineType.OUTPUT,
+                if (isCloudEngineConnected) {
+                    "Connected to Cloud Engine. Any shell command (ffmpeg, pip, git, nvidia-smi) runs on Cloud."
+                } else {
+                    "Ready. Type 'help', 'status', 'ls', or 'git' for supported commands."
+                }
+            )
         )
     }
 
@@ -152,6 +171,25 @@ fun TerminalScreen(
         commandHistory.add(cmd)
         historyIndex = -1
         terminalLines.add(TerminalLine(LineType.INPUT, cmd))
+        if (cmd.lowercase() == "clear") {
+            terminalLines.clear()
+            commandInput = ""
+            return
+        }
+        if (isCloudEngineConnected && onExecuteRemoteCommand != null) {
+            commandInput = ""
+            scope.launch {
+                val res = onExecuteRemoteCommand.invoke(cmd)
+                res.onSuccess { output ->
+                    output.lines().forEach { line ->
+                        terminalLines.add(TerminalLine(LineType.OUTPUT, line))
+                    }
+                }.onFailure { err ->
+                    terminalLines.add(TerminalLine(LineType.ERROR, "Cloud exec error: ${err.message}"))
+                }
+            }
+            return
+        }
         when (cmd.lowercase()) {
             "help" -> {
                 terminalLines.add(TerminalLine(LineType.OUTPUT, "Available standalone commands:"))
@@ -193,10 +231,10 @@ fun TerminalScreen(
             AgenticAppBar(
                 title = "Terminal",
                 actions = {
-                    if (isHostConnected) {
-                        StatusBadge(text = "Host PTY", color = BrandInfo)
-                    } else {
-                        StatusBadge(text = "Standalone SPI", color = BrandWarning)
+                    when {
+                        isCloudEngineConnected -> StatusBadge(text = "Cloud Engine", color = BrandInfo)
+                        isHostConnected -> StatusBadge(text = "Host PTY", color = BrandInfo)
+                        else -> StatusBadge(text = "Standalone SPI", color = BrandWarning)
                     }
                 }
             )
@@ -207,7 +245,7 @@ fun TerminalScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
-            if (!isHostConnected) {
+            if (!isHostConnected && !isCloudEngineConnected) {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
