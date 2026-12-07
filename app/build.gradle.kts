@@ -18,7 +18,7 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "dev.agentic.workspace"
+        applicationId = "dev.agentic.workspace.cloud"
         minSdk = 26
         targetSdk = 34
         versionCode = 6

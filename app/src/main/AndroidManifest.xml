@@ -80,7 +80,7 @@
 
         <provider
             android:name=".provider.AntigravityDocumentsProvider"
-            android:authorities="dev.agentic.workspace.documents"
+            android:authorities="${applicationId}.documents"
             android:exported="true"
             android:grantUriPermissions="true"
             android:permission="android.permission.MANAGE_DOCUMENTS">
