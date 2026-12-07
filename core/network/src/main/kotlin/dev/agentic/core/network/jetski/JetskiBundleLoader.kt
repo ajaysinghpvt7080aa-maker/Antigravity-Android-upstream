@@ -898,6 +898,16 @@ class JetskiBundleLoader {
                 pointer-events: none !important;
                 visibility: hidden !important;
               }
+              /* Transparent & enhanced chat composer box */
+              body.agy-layout-phone form,
+              body.agy-layout-phone [data-testid="chat-input-container"],
+              body.agy-layout-phone .chat-input-wrapper {
+                background-color: transparent !important;
+                background: rgba(255, 255, 255, 0.02) !important;
+                border: 1px solid rgba(255, 255, 255, 0.14) !important;
+                border-radius: 22px !important;
+                box-shadow: none !important;
+              }
               /* Keep seasonal "Hide snow" pill hidden by default on touchscreens; reveal briefly on ridge tap */
               body.agy-layout-phone [data-testid="holiday-frost-dismiss-button"] {
                 opacity: 0 !important;
@@ -2813,6 +2823,51 @@ class JetskiBundleLoader {
                 append("      let swipeStartX = 0;\n")
                 append("      let swipeStartY = 0;\n")
                 append("      window.__agySwipeDetected = false;\n")
+                append("      // Inject Gallery option into '+' Add Context menu\n")
+                append("      const __agyGalleryObserver = new MutationObserver(() => {\n")
+                append("        const dialogs = document.querySelectorAll('div[role=\"dialog\"], div[role=\"menu\"]');\n")
+                append("        dialogs.forEach((dlg) => {\n")
+                append("          if (dlg.querySelector('[data-agy-gallery-btn=\"1\"]')) return;\n")
+                append("          const txt = dlg.innerText || '';\n")
+                append("          if (txt.includes('Add Context') && txt.includes('Files')) {\n")
+                append("            const items = Array.from(dlg.querySelectorAll('button, [role=\"menuitem\"], div'));\n")
+                append("            const filesItem = items.find((el) => el.childElementCount <= 2 && el.textContent && el.textContent.trim() === 'Files');\n")
+                append("            const row = filesItem ? (filesItem.closest('button, [role=\"menuitem\"]') || filesItem.parentElement) : null;\n")
+                append("            if (row && row.parentElement) {\n")
+                append("              const galleryBtn = row.cloneNode(true);\n")
+                append("              galleryBtn.setAttribute('data-agy-gallery-btn', '1');\n")
+                append("              const walker = document.createTreeWalker(galleryBtn, NodeFilter.SHOW_TEXT);\n")
+                append("              let n;\n")
+                append("              while ((n = walker.nextNode())) {\n")
+                append("                if (n.nodeValue && n.nodeValue.trim() === 'Files') n.nodeValue = 'Gallery';\n")
+                append("              }\n")
+                append("              galleryBtn.addEventListener('click', (ev) => {\n")
+                append("                ev.preventDefault();\n")
+                append("                ev.stopPropagation();\n")
+                append("                const inp = document.createElement('input');\n")
+                append("                inp.type = 'file';\n")
+                append("                inp.accept = 'image/*,video/*';\n")
+                append("                inp.multiple = true;\n")
+                append("                inp.style.display = 'none';\n")
+                append("                inp.addEventListener('change', () => {\n")
+                append("                  const targetInput = document.querySelector('input[type=\"file\"]');\n")
+                append("                  if (targetInput && inp.files && inp.files.length > 0) {\n")
+                append("                    const dt = new DataTransfer();\n")
+                append("                    for (const f of inp.files) dt.items.add(f);\n")
+                append("                    targetInput.files = dt.files;\n")
+                append("                    targetInput.dispatchEvent(new Event('change', { bubbles: true }));\n")
+                append("                  }\n")
+                append("                  inp.remove();\n")
+                append("                });\n")
+                append("                document.body.appendChild(inp);\n")
+                append("                inp.click();\n")
+                append("              }, true);\n")
+                append("              row.parentElement.insertBefore(galleryBtn, row.nextSibling);\n")
+                append("            }\n")
+                append("          }\n")
+                append("        });\n")
+                append("      });\n")
+                append("      if (document.body) __agyGalleryObserver.observe(document.body, { childList: true, subtree: true });\n")
                 append("      window.__agySuppressContextUntil = 0;\n")
                 append("      window.__agyHandleAndroidBack = function() {\n")
                 append("        try {\n")
