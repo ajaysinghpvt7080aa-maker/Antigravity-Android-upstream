@@ -521,6 +521,13 @@ class JetskiBundleLoader {
                         .replace("200MB display limit", "500MB display limit")
                     text = text.substring(0, start) + slice + text.substring(end)
                 }
+                // 6. Global fallback: raise any remaining 20MB (20971520 / 20*1024*1024) limits to 100MB (104857600)
+                text = text
+                    .replace("20971520", "104857600")
+                    .replace("20*1024*1024", "104857600")
+                    .replace("20 * 1024 * 1024", "104857600")
+                    .replace("20MB", "100MB")
+                    .replace("20 MB", "100 MB")
             }
             var inlineVideoMatched = false
             run {
@@ -898,15 +905,35 @@ class JetskiBundleLoader {
                 pointer-events: none !important;
                 visibility: hidden !important;
               }
-              /* Transparent & enhanced chat composer box */
+              /* Transparent & enhanced chat composer box (larger & glassmorphic) */
               body.agy-layout-phone form,
               body.agy-layout-phone [data-testid="chat-input-container"],
               body.agy-layout-phone .chat-input-wrapper {
                 background-color: transparent !important;
-                background: rgba(255, 255, 255, 0.02) !important;
-                border: 1px solid rgba(255, 255, 255, 0.14) !important;
-                border-radius: 22px !important;
-                box-shadow: none !important;
+                background: rgba(18, 22, 32, 0.22) !important;
+                backdrop-filter: blur(12px) !important;
+                -webkit-backdrop-filter: blur(12px) !important;
+                border: 1px solid rgba(255, 255, 255, 0.18) !important;
+                border-radius: 24px !important;
+                box-shadow: 0 4px 20px rgba(0, 0, 0, 0.18) !important;
+                min-height: 96px !important;
+                padding: 8px 12px !important;
+              }
+              body.agy-layout-phone form > div,
+              body.agy-layout-phone [data-testid="chat-input-container"] > div,
+              body.agy-layout-phone [data-testid="chat-input"] {
+                background-color: transparent !important;
+                background: transparent !important;
+              }
+              body.agy-layout-phone [data-testid="chat-input"] textarea,
+              body.agy-layout-phone [data-testid="chat-input"] [contenteditable="true"],
+              body.agy-layout-phone form textarea,
+              body.agy-layout-phone form [contenteditable="true"] {
+                background-color: transparent !important;
+                background: transparent !important;
+                min-height: 56px !important;
+                font-size: 15px !important;
+                line-height: 1.45 !important;
               }
               /* Keep seasonal "Hide snow" pill hidden by default on touchscreens; reveal briefly on ridge tap */
               body.agy-layout-phone [data-testid="holiday-frost-dismiss-button"] {
