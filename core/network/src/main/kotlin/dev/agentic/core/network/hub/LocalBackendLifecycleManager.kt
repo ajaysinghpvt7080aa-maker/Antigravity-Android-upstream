@@ -322,7 +322,8 @@ class LocalBackendLifecycleManager(
                     "SSL_CERT_DIR" to "/etc/ssl/certs",
                     "TMPDIR" to "/tmp",
                     "GIT_TERMINAL_PROMPT" to "0",
-                    "NODE_OPTIONS" to "--max-old-space-size=512"
+                    "NODE_OPTIONS" to "--max-old-space-size=512",
+                    "UV_THREADPOOL_SIZE" to "4"
                 )
                 val askPassFile = File(provisioningManager.rootfsDir, "root/.antigravity-git-askpass.sh")
                 if (askPassFile.exists()) {
