@@ -14,11 +14,11 @@ enum class FrontendUiMode(val displayTitle: String) {
 }
 
 data class FrontendHostState(
-    val activeMode: FrontendUiMode = FrontendUiMode.NATIVE_JETBOX_FALLBACK,
+    val activeMode: FrontendUiMode = FrontendUiMode.REMOTE_HOST,
     val hasValidBundle: Boolean = false,
     val bundleMetadata: JetskiBundleMetadata? = null,
-    val remoteHostUrl: String? = null,
-    val statusMessage: String = "No Jetski Web bundle imported. Running Clean-Room Native Jetbox Fallback.",
+    val remoteHostUrl: String? = "https://claudemax.ai.studio",
+    val statusMessage: String = "Active UI: Remote Host (https://claudemax.ai.studio)",
     val lastValidationError: String? = null
 )
 
