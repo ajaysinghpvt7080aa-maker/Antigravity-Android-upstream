@@ -82,10 +82,11 @@ class JetskiFrontendModeManager(
         }
 
         _state.value = FrontendHostState(
-            activeMode = FrontendUiMode.NATIVE_JETBOX_FALLBACK,
+            activeMode = FrontendUiMode.REMOTE_HOST,
             hasValidBundle = false,
             bundleMetadata = null,
-            statusMessage = "No Jetski Web bundle imported. Import language_server.exe or jetski-web.zip to launch the original Antigravity frontend.",
+            remoteHostUrl = "https://claudemax.ai.studio",
+            statusMessage = "Remote Host active: https://claudemax.ai.studio",
             lastValidationError = null
         )
         return _state.value
