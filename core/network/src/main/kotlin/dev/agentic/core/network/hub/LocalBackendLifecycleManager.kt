@@ -124,6 +124,9 @@ class LocalBackendLifecycleManager(
      * Starts the original Antigravity backend on-device inside the application sandbox.
      */
     suspend fun startBackend(targetPort: Int = DEFAULT_HTTP_PORT): Result<DesktopHubConfig> = scope.async {
+        Log.i(TAG, "Local backend disabled: using remote host (https://claudemax.ai.studio)")
+        _backendState.value = LocalBackendState.Stopped
+        return@async Result.failure(IllegalStateException("Local backend disabled in remote host mode"))
         lifecycleMutex.withLock {
             if (activeProcess?.isAlive == true && _backendState.value is LocalBackendState.Running) {
                 Log.i(TAG, "Backend already running on port $activePort")
