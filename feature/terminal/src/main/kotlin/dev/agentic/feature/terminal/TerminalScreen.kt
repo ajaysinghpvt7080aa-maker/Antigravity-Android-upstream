@@ -43,10 +43,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.launch
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -145,6 +148,8 @@ fun TerminalScreen(
     }
 
     val listState = rememberLazyListState()
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
 
     fun executeCommand(rawCmd: String) {
         val cmd = rawCmd.trim()
@@ -155,10 +160,28 @@ fun TerminalScreen(
         when (cmd.lowercase()) {
             "help" -> {
                 terminalLines.add(TerminalLine(LineType.OUTPUT, "Available standalone commands:"))
+                terminalLines.add(TerminalLine(LineType.OUTPUT, "  linux-setup - download & install lightweight Alpine Linux (~3 MB)"))
                 terminalLines.add(TerminalLine(LineType.OUTPUT, "  status - show device and workspace runtime status"))
                 terminalLines.add(TerminalLine(LineType.OUTPUT, "  ls, ls -la - list files in sandboxed project root"))
                 terminalLines.add(TerminalLine(LineType.OUTPUT, "  git, git status - display on-device workspace status"))
                 terminalLines.add(TerminalLine(LineType.OUTPUT, "  clear  - clear terminal history"))
+            }
+            "linux-setup", "alpine-setup" -> {
+                if (AlpineLinuxManager.isInstalled(context)) {
+                    terminalLines.add(TerminalLine(LineType.INFO, "Alpine Linux is already installed at ${AlpineLinuxManager.getRootfsDir(context).absolutePath}"))
+                } else {
+                    terminalLines.add(TerminalLine(LineType.INFO, "Starting Alpine Linux setup..."))
+                    coroutineScope.launch {
+                        val result = AlpineLinuxManager.installAlpine(context) { msg ->
+                            terminalLines.add(TerminalLine(LineType.INFO, msg))
+                        }
+                        result.onSuccess { msg ->
+                            terminalLines.add(TerminalLine(LineType.OUTPUT, msg))
+                        }.onFailure { err ->
+                            terminalLines.add(TerminalLine(LineType.ERROR, "Setup failed: ${err.message}"))
+                        }
+                    }
+                }
             }
             "status" -> {
                 terminalLines.add(TerminalLine(LineType.OUTPUT, "Runtime: Standalone Device-Only (ADR-01)"))
@@ -175,8 +198,10 @@ fun TerminalScreen(
                 terminalLines.clear()
             }
             else -> {
-                terminalLines.add(TerminalLine(LineType.ERROR, "Command '$cmd' requires the PRoot/Host PTY shell."))
-                terminalLines.add(TerminalLine(LineType.INFO, "Run shell commands via the AI agent or connect a Workspace Host."))
+                coroutineScope.launch {
+                    val output = AlpineLinuxManager.runCommand(context, cmd)
+                    terminalLines.add(TerminalLine(LineType.OUTPUT, output))
+                }
             }
         }
         commandInput = ""
